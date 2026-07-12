@@ -1,0 +1,30 @@
+name: rust
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+
+# CI covers the SELF-CONTAINED default workspace only (crates.io deps).
+#
+# NOT covered here: crates/engine-adapter-stockfish — it path-deps the
+# AdaWorldAPI sibling forks (stockfish-rs -> shakmaty + ndarray + lance-graph)
+# and needs the sibling-checkout layout stockfish-rs's own CI reproduces
+# (actions/checkout of each fork side-by-side, toolchain 1.95). Wire that up
+# the same way .github/workflows/rust.yml does in AdaWorldAPI/stockfish-rs
+# once this repo gets a WORKSPACE_PAT secret; skipped for now.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust + components
+        run: rustup toolchain install stable --component clippy,rustfmt --profile minimal
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: check
+        run: cargo check --workspace
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace

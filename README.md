@@ -1,0 +1,147 @@
+# lichess-rs — the BOT ELO endgame harness
+
+> A lichess BOT account plays real games; the rating that comes back is the
+> measurement. This repo is the live-rating vehicle for the `stockfish-rs`
+> engine ladder — **ELO is measured, never asserted** (iron rule 2, see
+> `CLAUDE.md`). Operator-seeded 2026-07-12 ("scaffold a rust harness for the
+> BOT ELO endgame").
+
+## The measurement landscape
+
+The whole point of this repo is that there is exactly one place an engine can
+acquire a *live, third-party, longitudinal* rating:
+
+| Anchor | What it gives an engine | Access |
+|---|---|---|
+| **lichess Bot API** (`/api/bot/*`) | A real, public, Glicko-2 rating on a BOT account, earned in real games against humans and other bots. The only live rating anchor open to engines. | Free; a dedicated account upgraded via `POST /api/bot/account/upgrade` (irreversible, requires zero games played) + a `bot:play` token. |
+| **lichess open database** (`database.lichess.org`) | Offline anchors: 4M+ rating-labeled puzzles (CSV, CC0) for strength curves by rating bucket and tactical theme; monthly PGN dumps for calibration. | Free static downloads, no account, no rate limit. |
+| **fishnet** | Offline anchor: Stockfish's own distributed analysis network — a reference eval to diff against, not a rating. | Open source. |
+| **chess.com** | Nothing, for us: its API is gated to human players; engine/bot accounts have no sanctioned rating path. | Closed to engines. |
+
+So: live rating = lichess BOT account; everything else is an offline
+calibration signal. A strength claim in this workspace carries a game count
+and a rating deviation, or it does not get made.
+
+## Architecture
+
+```
+                    lichess.org
+                        │  ndjson streams + REST (rustls only)
+        ┌───────────────┴───────────────┐
+        │  crates/lichess-bot (bin)     │  event loop:
+        │  api.rs   typed stream shapes │  /api/stream/event → accept standard
+        │  game.rs  per-game task       │  challenges → per-game stream →
+        │  main.rs  challenge policy    │  position replay (shakmaty) →
+        └───────────────┬───────────────┘  Engine::best_move → POST move
+                        │ Arc<dyn Engine + Send + Sync>
+        ┌───────────────┴───────────────┐
+        │  crates/engine-adapter (lib)  │  the Engine trait
+        │  MaterialGreedy               │  zero-dep default (toy)
+        └───────────────┬───────────────┘
+                        │ detached (excluded) crate, sibling checkouts
+        ┌───────────────┴───────────────────────────┐
+        │  crates/engine-adapter-stockfish           │
+        │  L1Static = argmax mover-POV static NNUE   │
+        │  eval: -evaluate(net, pos.play(m))         │
+        │  (stockfish-rs → shakmaty fork + ndarray)  │
+        └────────────────────────────────────────────┘
+```
+
+The engine ladder starts at a known floor and climbs: `MaterialGreedy` (toy)
+→ `L1Static` (static NNUE eval, no search) → `stockfish_rs::search` (negamax
++ quiescence, already shipped upstream) → the upstream heuristic stack as it
+lands. Each rung gets its own BOT-account measurement window.
+
+- **Token**: `LICHESS_BOT_TOKEN` env var, scope `bot:play`, never committed.
+- **Etiquette** (iron rule 6): long-lived streams (never polling), bounded
+  reconnect backoff, `Retry-After` honored on 429, BOT account only —
+  the client has no code path to the Board API.
+- **Skeleton honesty**: everything unverified against the live API carries a
+  `TODO(probe-first)` marker in source. The next step for those sites is a
+  live probe with a real token, not more code.
+
+## Building
+
+Default workspace — self-contained, crates.io deps only, stable toolchain:
+
+```sh
+cargo check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+LICHESS_BOT_TOKEN=... cargo run -p lichess-bot   # needs a real BOT token
+```
+
+The stockfish arm (`crates/engine-adapter-stockfish`) path-deps the
+AdaWorldAPI sibling forks per the workspace P0 fork policy, laid out
+side-by-side (the same sibling-checkout convention tesseract-rs CI uses with
+lance-graph, and stockfish-rs CI uses with shakmaty/ndarray):
+
+```
+<workspace>/
+├── lichess-rs/       # this repo
+├── stockfish-rs/     # AdaWorldAPI/stockfish-rs  (→ pulls the two below)
+├── shakmaty/         # AdaWorldAPI/shakmaty      (crate at shakmaty/shakmaty)
+├── ndarray/          # AdaWorldAPI/ndarray
+└── lance-graph/      # AdaWorldAPI/lance-graph   (stockfish-rs dev-dep)
+```
+
+Symlinks to existing checkouts work (kernel path resolution follows the link
+before resolving `..`, so the forks' own `../` path deps land correctly):
+
+```sh
+ln -s /home/user/stockfish-rs /workspace/stockfish-rs   # etc.
+cargo +1.95 check --manifest-path crates/engine-adapter-stockfish/Cargo.toml
+cargo +1.95 test  --manifest-path crates/engine-adapter-stockfish/Cargo.toml
+```
+
+Toolchain 1.95 for that arm (the ndarray manifest gate). The net-gated test
+reads `nn-1b6a82263149.nnue` via `$STOCKFISH_NET` (or
+`/workspace/networks/`) and skips when absent, same convention as
+stockfish-rs.
+
+Why the stockfish arm is a **detached excluded crate** rather than a cargo
+feature: cargo loads optional path-dep manifests unconditionally, so a
+feature-gated `stockfish-rs` dep inside a workspace member would break even
+the default `cargo check` whenever the sibling is absent (measured, not
+assumed). Excluding the crate keeps the default workspace standalone.
+
+Two shakmaty packages meet inside the stockfish arm — registry `=0.30.0`
+(the `Engine` trait's types) and the fork `0.30.1` (stockfish-rs's types).
+`L1Static` bridges them losslessly at the trait boundary via FEN/UCI strings
+and re-validates the returned move against the caller's position.
+
+## Game-database layer (design, operator-directed)
+
+**Status: design/queued — none of this is implemented.**
+
+Categorized game databases (openings by ECO, endgame classes, tactical-theme
+puzzle buckets, per-rating-band human games) will be **lazy-loaded from baked
+release files**, following the shipped precedent in lance-graph
+`crates/bgz-tensor` (`src/hydrate.rs` + `data/manifest.json`):
+
+- **Baked shards as GitHub release assets** — the repo carries only a
+  `manifest.json` (source, shard list, byte sizes, release tag); the binary
+  data lives on a release (bgz-tensor precedent: 41 shards, 685 MB, tag
+  `v0.1.0-bgz-data`).
+- **sha256 per shard in the manifest**; a `--verify` path recomputes and
+  compares before any shard is trusted.
+- **`--download / --reindex / --verify` hydrate binary** — download pulls
+  enabled shards from the release; reindex rebuilds shards locally from the
+  upstream source (for us: the CC0 lichess database dumps); verify checks
+  integrity. Feature flags select which categories hydrate, zero download by
+  default.
+- **Eventually JIT-compiled access paths**: hot query shapes over the baked
+  databases (opening-book probe, endgame-class lookup, puzzle-battery
+  iteration) compiled at runtime via jitson/Cranelift through
+  lance-graph-planner, the same JIT seam the planner already exposes.
+
+Sequencing: the puzzle battery (offline strength curve from the CC0 puzzle
+CSV) is the first consumer and needs only the manifest + verify + download
+paths; the JIT layer waits until a measured hot path justifies it
+(probe-first — no mechanism lands without a measurement gate).
+
+## License
+
+GPL-3.0 — forced and embraced: lichess-rs consumes `stockfish-rs`, which is
+GPL-3.0 as a derivative of both Stockfish (GPLv3) and shakmaty (GPL-3.0).
+Full text in `LICENSE`. Never vendor this code into non-GPL siblings.

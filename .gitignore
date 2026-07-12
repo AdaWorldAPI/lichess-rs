@@ -1,0 +1,8 @@
+/target
+target/
+*.nnue
+.env
+# The detached stockfish arm resolves against local sibling checkouts; its
+# lock reflects local state, not the repo's.
+crates/engine-adapter-stockfish/Cargo.lock
+crates/engine-adapter-stockfish/target/

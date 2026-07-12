@@ -1,0 +1,25 @@
+[package]
+name = "lichess-bot"
+description = "Lichess BOT event-loop skeleton: account event stream -> accept standard challenges -> per-game state stream -> Engine trait -> move submission. Token from LICHESS_BOT_TOKEN (env only, never committed)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lichess-bot"
+path = "src/main.rs"
+
+[dependencies]
+engine-adapter = { path = "../engine-adapter" }
+# Registry shakmaty, same pin + rationale as engine-adapter (the two crates
+# must share one shakmaty so `Chess`/`Move` flow across the Engine trait).
+shakmaty = "=0.30.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# rustls ONLY (never native-tls/openssl) — matches the sibling stockfish-web
+# convention; "stream" for the long-lived ndjson connections.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# StreamExt over reqwest::Response::bytes_stream for the ndjson line loop.
+futures-util = { version = "0.3", default-features = false }

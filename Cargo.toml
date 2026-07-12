@@ -1,0 +1,19 @@
+# lichess-rs — the BOT ELO endgame harness (GPL-3.0, see LICENSE).
+#
+# The default workspace is SELF-CONTAINED: it builds with crates.io deps only,
+# no sibling checkouts needed. The stockfish arm lives in the EXCLUDED crate
+# `crates/engine-adapter-stockfish`, which path-deps the AdaWorldAPI siblings
+# (stockfish-rs -> shakmaty fork + ndarray fork) via the sibling-checkout
+# convention (see README § Building). It is excluded — not feature-gated —
+# because cargo loads optional path-dep manifests unconditionally: a missing
+# sibling would break even the default `cargo check` (measured, not assumed).
+[workspace]
+resolver = "2"
+members = ["crates/lichess-bot", "crates/engine-adapter"]
+exclude = ["crates/engine-adapter-stockfish"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false

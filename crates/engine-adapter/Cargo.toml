@@ -1,0 +1,18 @@
+[package]
+name = "engine-adapter"
+description = "Engine trait + dependency-light MaterialGreedy default, so the lichess-rs workspace builds standalone. The NNUE-backed L1Static lives in the sibling-requiring crates/engine-adapter-stockfish."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# crates.io shakmaty for the DEFAULT build (per the scaffold directive: no path
+# deps into the sibling tree from the default build). Pinned =0.30.0 for two
+# measured reasons: (1) 0.30.1 raises MSRV to 1.95 while this workspace's
+# default toolchain is stable 1.94; (2) the AdaWorldAPI fork consumed by the
+# stockfish arm is version 0.30.1 — pinning the registry side to a DIFFERENT
+# version lets both packages coexist in the engine-adapter-stockfish dependency
+# graph without a PackageId collision (same name + same version from two
+# sources is rejected by cargo).
+shakmaty = "=0.30.0"

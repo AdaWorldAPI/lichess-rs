@@ -1,0 +1,36 @@
+# engine-adapter-stockfish — the NNUE-backed L1Static Engine impl.
+#
+# DETACHED from the lichess-rs workspace (root Cargo.toml `exclude`s it, the
+# empty [workspace] table below stops the upward walk): it path-deps the
+# AdaWorldAPI sibling forks, and cargo loads path-dep manifests
+# unconditionally — as a workspace member (even feature-gated) a missing
+# sibling would break the DEFAULT `cargo check`. Detached, the default
+# workspace stays standalone and this crate is checked separately:
+#
+#   ln -s /home/user/stockfish-rs /workspace/stockfish-rs   # sibling layout
+#   ln -s /home/user/shakmaty     /workspace/shakmaty
+#   ln -s /home/user/ndarray      /workspace/ndarray
+#   ln -s /home/user/lance-graph  /workspace/lance-graph    # stockfish-rs dev-dep
+#   cargo +1.95 check --manifest-path crates/engine-adapter-stockfish/Cargo.toml
+#
+# Toolchain: 1.95 (the ndarray manifest gate, inherited through stockfish-rs).
+[workspace]
+
+[package]
+name = "engine-adapter-stockfish"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+description = "L1Static: argmax mover-POV static NNUE eval over stockfish-rs, behind the engine-adapter Engine trait. GPL-3.0 (derivative of Stockfish + shakmaty)."
+publish = false
+
+[dependencies]
+# The trait crate (workspace member; pulls registry shakmaty =0.30.0).
+engine-adapter = { path = "../engine-adapter" }
+# The AdaWorldAPI fork siblings (P0 fork policy). NOTE: this `shakmaty` is the
+# FORK at 0.30.1 — a DIFFERENT package from engine-adapter's registry =0.30.0.
+# Their `Chess`/`Move` types are incompatible; the adapter bridges via
+# FEN/UCI strings at the trait boundary (see src/lib.rs).
+shakmaty = { path = "../../../shakmaty/shakmaty" }
+stockfish-rs = { path = "../../../stockfish-rs" }
