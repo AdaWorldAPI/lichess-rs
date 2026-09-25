@@ -20,7 +20,7 @@
 name = "engine-adapter-stockfish"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.98.1"
 license = "GPL-3.0-or-later"
 description = "L1Static: argmax mover-POV static NNUE eval over stockfish-rs, behind the engine-adapter Engine trait. GPL-3.0 (derivative of Stockfish + shakmaty)."
 publish = false
