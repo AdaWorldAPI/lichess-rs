@@ -6,3 +6,6 @@ target/
 # lock reflects local state, not the repo's.
 crates/engine-adapter-stockfish/Cargo.lock
 crates/engine-adapter-stockfish/target/
+
+# No tracked Cargo.lock (no pins, 2026-10-16): builds resolve the latest heads.
+Cargo.lock
