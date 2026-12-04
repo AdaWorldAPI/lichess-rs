@@ -34,3 +34,11 @@ engine-adapter = { path = "../engine-adapter" }
 # FEN/UCI strings at the trait boundary (see src/lib.rs).
 shakmaty = { path = "../../../shakmaty/shakmaty" }
 stockfish-rs = { path = "../../../stockfish-rs" }
+# The bot loop, for the `lichess-bot-stockfish` binary (the deployable bot:
+# the default workspace's `lichess-bot` binary plays the toy MaterialGreedy).
+lichess-bot = { path = "../lichess-bot" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[[bin]]
+name = "lichess-bot-stockfish"
+path = "src/bin/lichess-bot-stockfish.rs"

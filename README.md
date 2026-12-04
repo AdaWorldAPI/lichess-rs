@@ -110,6 +110,21 @@ Two shakmaty packages meet inside the stockfish arm — registry `=0.30.0`
 `L1Static` bridges them losslessly at the trait boundary via FEN/UCI strings
 and re-validates the returned move against the caller's position.
 
+## Deploying (Railway)
+
+`deploy/Dockerfile` builds `lichess-bot-stockfish`, the bot loop driving the
+NNUE `L1Static` engine. It clones the four siblings next to this repo, fetches
+the public net `nn-1b6a82263149.nnue` from `NET_URL` and checks its sha256. The
+image is a worker: it serves no HTTP port.
+
+On the Railway service: Dockerfile path `deploy/Dockerfile`, and one secret,
+`LICHESS_BOT_TOKEN` (a `bot:play` token of an upgraded BOT account). Without
+the token the bot exits at start-up with a config error, so set it before the
+first deploy.
+
+The plain `lichess-bot` binary in the default workspace still plays the toy
+`MaterialGreedy`; both binaries share `lichess_bot::run(engine)`.
+
 ## Game-database layer (design, operator-directed)
 
 **Status: design/queued — none of this is implemented.**
