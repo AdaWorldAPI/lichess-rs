@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use engine_adapter::Engine;
+use engine_adapter::{Clock, Engine, Game, Turn};
 use futures_util::StreamExt;
 use shakmaty::{fen::Fen, uci::UciMove, CastlingMode, Chess, Color, Position};
 
@@ -15,7 +15,11 @@ use crate::api::{BotClient, BotError, GameFull, GameState, NdjsonLines};
 /// validated against shakmaty legality — a mismatch is a hard error, never a
 /// silent skip (the stream is the ground truth; diverging from it means our
 /// local board is wrong).
-pub fn position_after(initial_fen: &str, moves: &str) -> Result<Chess, BotError> {
+///
+/// The moves come back beside the position, castling always written as the
+/// king's move.
+pub fn position_after(initial_fen: &str, moves: &str) -> Result<(Chess, Vec<String>), BotError> {
+    let mut played = Vec::new();
     let mut pos: Chess = if initial_fen == "startpos" || initial_fen.is_empty() {
         Chess::default()
     } else {
@@ -32,11 +36,12 @@ pub fn position_after(initial_fen: &str, moves: &str) -> Result<Chess, BotError>
         let m = uci
             .to_move(&pos)
             .map_err(|e| BotError::Game(format!("illegal UCI {uci_str:?}: {e}")))?;
+        played.push(m.to_uci(CastlingMode::Standard).to_string());
         pos = pos
             .play(m)
             .map_err(|e| BotError::Game(format!("unplayable UCI {uci_str:?}: {e}")))?;
     }
-    Ok(pos)
+    Ok((pos, played))
 }
 
 /// Human-readable description of one player slot (bot/human name, or the
@@ -65,32 +70,53 @@ fn our_color(full: &GameFull, our_id: &str) -> Result<Color, BotError> {
     }
 }
 
+/// What stays the same for a whole game.
+struct Setup {
+    initial_fen: String,
+    color: Color,
+    timed: bool,
+}
+
 /// React to one `gameState`: if the game is running and it is our turn,
-/// compute and submit a move. Returns `false` once the game is over.
+/// compute and submit a move. Returns the engine's game while it goes on.
 async fn on_state(
     bot: &BotClient,
-    engine: &(dyn Engine + Send + Sync),
+    mut game: Box<dyn Game>,
     game_id: &str,
-    initial_fen: &str,
-    color: Color,
+    setup: &Setup,
     state: &GameState,
-) -> Result<bool, BotError> {
+) -> Result<Option<Box<dyn Game>>, BotError> {
     if !state.is_running() {
         println!("[{game_id}] game over: status={}", state.status);
-        return Ok(false);
+        return Ok(None);
     }
-    let pos = position_after(initial_fen, &state.moves)?;
-    if pos.turn() != color {
-        return Ok(true); // opponent to move; wait for the next line
+    let (pos, moves) = position_after(&setup.initial_fen, &state.moves)?;
+    if pos.turn() != setup.color {
+        return Ok(Some(game)); // opponent to move; wait for the next line
     }
-    match engine.best_move(&pos) {
+    let clock = |left, increment| Clock { left, increment };
+    let turn = Turn {
+        initial_fen: setup.initial_fen.clone(),
+        moves,
+        pos: pos.clone(),
+        clock: setup.timed.then_some([
+            clock(state.wtime, state.winc),
+            clock(state.btime, state.binc),
+        ]),
+    };
+    // A search takes seconds; the other games go on meanwhile.
+    let (game, best) = tokio::task::spawn_blocking(move || {
+        let best = game.play(&turn);
+        (game, best)
+    })
+    .await
+    .map_err(|e| BotError::Game(format!("the engine failed: {e}")))?;
+    match best {
         Some(m) => {
             let uci = m.to_uci(pos.castles().mode()).to_string();
             println!(
-                "[{game_id}] {} plays {uci} (wtime={}ms btime={}ms)",
-                engine.name(),
-                state.wtime,
-                state.btime
+                "[{game_id}] plays {uci} (wtime={}ms btime={}ms)",
+                state.wtime, state.btime
             );
             bot.play_move(game_id, &uci).await?;
         }
@@ -100,7 +126,7 @@ async fn on_state(
             println!("[{game_id}] no legal move locally; awaiting server state");
         }
     }
-    Ok(true)
+    Ok(Some(game))
 }
 
 /// Drive one game to completion over its ndjson stream.
@@ -119,7 +145,8 @@ pub async fn play_game(
     let mut stream = resp.bytes_stream();
     let mut lines = NdjsonLines::new();
 
-    let mut ctx: Option<(String, Color)> = None; // (initial_fen, our color)
+    let mut game = engine.new_game();
+    let mut setup: Option<Setup> = None;
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| BotError::Http(e.to_string()))?;
@@ -135,38 +162,26 @@ pub async fn play_game(
                         describe_player(&full.black),
                         full.initial_fen
                     );
-                    let keep = on_state(
-                        bot.as_ref(),
-                        engine.as_ref(),
-                        &game_id,
-                        &full.initial_fen,
+                    let s = setup.insert(Setup {
+                        initial_fen: full.initial_fen,
                         color,
-                        &full.state,
-                    )
-                    .await?;
-                    if !keep {
-                        return Ok(());
+                        timed: full.clock.is_some(),
+                    });
+                    match on_state(&bot, game, &game_id, s, &full.state).await? {
+                        Some(on) => game = on,
+                        None => return Ok(()),
                     }
-                    ctx = Some((full.initial_fen, color));
                 }
                 Some("gameState") => {
-                    let Some((initial_fen, color)) = ctx.as_ref() else {
+                    let Some(setup) = &setup else {
                         return Err(BotError::Game(
                             "gameState before gameFull on game stream".to_string(),
                         ));
                     };
                     let state: GameState = serde_json::from_value(v)?;
-                    let keep = on_state(
-                        bot.as_ref(),
-                        engine.as_ref(),
-                        &game_id,
-                        initial_fen,
-                        *color,
-                        &state,
-                    )
-                    .await?;
-                    if !keep {
-                        return Ok(());
+                    match on_state(&bot, game, &game_id, setup, &state).await? {
+                        Some(on) => game = on,
+                        None => return Ok(()),
                     }
                 }
                 Some(other) => {
@@ -192,7 +207,7 @@ mod tests {
 
     #[test]
     fn position_after_replays_moves() {
-        let pos = position_after("startpos", "e2e4 e7e5 g1f3").expect("legal sequence");
+        let (pos, _) = position_after("startpos", "e2e4 e7e5 g1f3").expect("legal sequence");
         assert_eq!(pos.turn(), Color::Black);
         assert_eq!(
             pos.board().piece_at(Square::F3),
@@ -202,10 +217,22 @@ mod tests {
 
     #[test]
     fn position_after_accepts_custom_fen() {
-        let pos =
+        let (pos, _) =
             position_after("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1", "d1d5").expect("legal capture");
         assert_eq!(pos.turn(), Color::Black);
         assert_eq!(pos.board().piece_at(Square::D5), Some(Color::White.queen()));
+    }
+
+    /// lichess may write castling either way; the engine gets one.
+    #[test]
+    fn castling_is_always_the_kings_move() {
+        let before = "e2e4 e7e5 g1f3 g8f6 f1c4 f8c5";
+        for castles in ["e1g1", "e1h1"] {
+            let (pos, moves) =
+                position_after("startpos", &format!("{before} {castles}")).expect("legal sequence");
+            assert_eq!(moves.last().map(String::as_str), Some("e1g1"));
+            assert_eq!(pos.board().king_of(Color::White), Some(Square::G1));
+        }
     }
 
     #[test]

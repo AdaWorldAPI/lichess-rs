@@ -86,6 +86,9 @@ pub struct GameFull {
     pub initial_fen: String,
     /// The embedded current state (moves so far, clocks, status).
     pub state: GameState,
+    /// `null` or missing for a game without a clock.
+    #[serde(default)]
+    pub clock: Option<serde_json::Value>,
 }
 
 fn startpos() -> String {
@@ -116,6 +119,11 @@ pub struct GameState {
     pub wtime: u64,
     #[serde(default)]
     pub btime: u64,
+    /// White/Black increment per move, milliseconds.
+    #[serde(default)]
+    pub winc: u64,
+    #[serde(default)]
+    pub binc: u64,
     /// `"started"`, `"mate"`, `"resign"`, `"draw"`, `"aborted"`, ...
     #[serde(default)]
     pub status: String,

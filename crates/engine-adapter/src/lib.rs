@@ -19,7 +19,57 @@
 // incompatible `Chess`/`Move` types, bridged at the adapter boundary.
 pub use shakmaty;
 
-use shakmaty::{Chess, Move, Position, Role};
+use std::sync::Arc;
+
+use shakmaty::{Chess, Color, Move, Position, Role};
+
+/// What an engine is told when it has to move in a game.
+#[derive(Clone, Debug)]
+pub struct Turn {
+    /// `startpos` or the FEN the game began with.
+    pub initial_fen: String,
+    /// All moves so far in UCI, castling as the king's move (`e1g1`).
+    pub moves: Vec<String>,
+    /// The position after them.
+    pub pos: Chess,
+    /// The time left and the increment, in milliseconds, White's first. `None`
+    /// for a game without a clock.
+    pub clock: Option<[Clock; 2]>,
+}
+
+/// One side's clock, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub left: u64,
+    pub increment: u64,
+}
+
+impl Turn {
+    /// The clock of the side to move.
+    pub fn own_clock(&self) -> Option<Clock> {
+        let [white, black] = self.clock?;
+        Some(match self.pos.turn() {
+            Color::White => white,
+            Color::Black => black,
+        })
+    }
+}
+
+/// One game being played. It may think between two calls, on the opponent's
+/// time; dropping it ends that.
+pub trait Game: Send {
+    /// The move to play, or `None` when there is none. Blocks while it thinks.
+    fn play(&mut self, turn: &Turn) -> Option<Move>;
+}
+
+/// A game of an engine that only knows positions.
+struct Plain<E: ?Sized>(Arc<E>);
+
+impl<E: Engine + Send + Sync + ?Sized> Game for Plain<E> {
+    fn play(&mut self, turn: &Turn) -> Option<Move> {
+        self.0.best_move(&turn.pos)
+    }
+}
 
 /// A chess mover: given a position, produce a move (or `None` when terminal).
 ///
@@ -34,6 +84,15 @@ pub trait Engine {
     /// Human-readable engine name (shows up in logs and, eventually, in the
     /// per-engine measurement ledger).
     fn name(&self) -> &str;
+
+    /// Begin a game. An engine that remembers the game, or uses the clock, has
+    /// its own; the default asks [`best_move`](Self::best_move) every time.
+    fn new_game(self: Arc<Self>) -> Box<dyn Game>
+    where
+        Self: Send + Sync + 'static,
+    {
+        Box::new(Plain(self))
+    }
 }
 
 /// Toy default engine: grab the most valuable capture/promotion available,

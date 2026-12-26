@@ -27,6 +27,9 @@ use shakmaty as sf; // AdaWorldAPI fork 0.30.1 (stockfish-rs types)
 use stockfish_rs::eval::network_eval::evaluate;
 use stockfish_rs::net::loader::Network;
 
+mod search;
+pub use search::Search;
+
 /// Errors constructing an [`L1Static`].
 #[derive(Debug)]
 pub enum L1Error {
@@ -50,6 +53,22 @@ impl std::fmt::Display for L1Error {
 
 impl std::error::Error for L1Error {}
 
+/// The net at `$STOCKFISH_NET` (the same env contract stockfish-rs's own
+/// net-gated tests use).
+fn load_net() -> Result<Network, L1Error> {
+    let path = std::env::var("STOCKFISH_NET")
+        .map_err(|_| L1Error::NetNotFound("STOCKFISH_NET is not set".to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|e| L1Error::Io(format!("{path}: {e}")))?;
+    Network::from_bytes(&bytes).map_err(|e| L1Error::Load(format!("{e:?}")))
+}
+
+/// The registry's move for `uci`, validated against the caller's position, so a
+/// bridge bug can never emit an illegal move.
+fn uci_move(uci: &str, pos: &lichess_shakmaty::Chess) -> Option<lichess_shakmaty::Move> {
+    let uci: lichess_shakmaty::uci::UciMove = uci.parse().ok()?;
+    uci.to_move(pos).ok()
+}
+
 /// Static-eval argmax engine over the loaded NNUE network.
 pub struct L1Static {
     net: Network,
@@ -59,10 +78,7 @@ impl L1Static {
     /// Load the net from `$STOCKFISH_NET` (the same env contract
     /// stockfish-rs's own net-gated tests use).
     pub fn from_env() -> Result<Self, L1Error> {
-        let path = std::env::var("STOCKFISH_NET")
-            .map_err(|_| L1Error::NetNotFound("STOCKFISH_NET is not set".to_string()))?;
-        let bytes = std::fs::read(&path).map_err(|e| L1Error::Io(format!("{path}: {e}")))?;
-        Self::from_bytes(&bytes)
+        Ok(Self { net: load_net()? })
     }
 
     /// Parse a `.nnue` byte image (delegates to the proven
@@ -100,11 +116,8 @@ impl Engine for L1Static {
         }
         let (_, sf_move) = best?;
 
-        // Fork move -> UCI -> registry move, re-validated against the
-        // caller's position (so a bridge bug can never emit an illegal move).
-        let uci_str = sf_move.to_uci(sf_pos.castles().mode()).to_string();
-        let uci: lichess_shakmaty::uci::UciMove = uci_str.parse().ok()?;
-        uci.to_move(pos).ok()
+        // Fork move -> UCI -> registry move.
+        uci_move(&sf_move.to_uci(sf_pos.castles().mode()).to_string(), pos)
     }
 
     fn name(&self) -> &str {

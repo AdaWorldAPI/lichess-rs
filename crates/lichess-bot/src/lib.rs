@@ -9,7 +9,7 @@
 //! `lichess-bot` binary passes [`engine_adapter::MaterialGreedy`]
 //! (dependency-free toy, keeps the workspace standalone); the
 //! `lichess-bot-stockfish` binary in the detached
-//! `crates/engine-adapter-stockfish` passes the NNUE-backed `L1Static`.
+//! `crates/engine-adapter-stockfish` passes an NNUE-backed engine.
 //!
 //! This is a harness SKELETON: everything marked `TODO(probe-first)` is
 //! unverified against the live API. ELO claims come from played games only
@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 pub use engine_adapter::Engine;
 use futures_util::StreamExt;
+use tokio::sync::Semaphore;
 
 pub use api::BotError;
 use api::{BotClient, Challenge, GameEventInfo, NdjsonLines};
@@ -40,8 +41,15 @@ pub async fn run(engine: Arc<dyn Engine + Send + Sync>) -> Result<(), BotError> 
                 .to_string(),
         )
     })?;
-    let bot = Arc::new(BotClient::new(token));
+    run_with(BotClient::new(token), engine).await
+}
 
+/// [`run`] with a client of the caller's, such as one for a test server.
+pub async fn run_with(
+    bot: BotClient,
+    engine: Arc<dyn Engine + Send + Sync>,
+) -> Result<(), BotError> {
+    let bot = Arc::new(bot);
     let account = bot.account().await?;
     println!(
         "authenticated as {} (id={}), engine={}",
@@ -53,8 +61,9 @@ pub async fn run(engine: Arc<dyn Engine + Send + Sync>) -> Result<(), BotError> 
     // Hold the account event stream open; reconnect with bounded backoff
     // (iron rule 6: never hammer the endpoint).
     let mut backoff = 0usize;
+    let seats = Arc::new(Semaphore::new(max_games()));
     loop {
-        match event_loop(&bot, &engine, &account.id).await {
+        match event_loop(&bot, &engine, &account.id, &seats).await {
             Ok(()) => {
                 println!("event stream closed cleanly; reconnecting");
                 backoff = 0;
@@ -70,11 +79,19 @@ pub async fn run(engine: Arc<dyn Engine + Send + Sync>) -> Result<(), BotError> 
     }
 }
 
+/// How many games are played at once, `LICHESS_MAX_GAMES` or 2. A searching
+/// engine keeps one core busy for each, on the opponent's time as well.
+fn max_games() -> usize {
+    let set = std::env::var("LICHESS_MAX_GAMES").ok();
+    set.and_then(|n| n.parse().ok()).unwrap_or(2)
+}
+
 /// One pass over the account event stream, until it closes or errors.
 async fn event_loop(
     bot: &Arc<BotClient>,
     engine: &Arc<dyn Engine + Send + Sync>,
     our_id: &str,
+    seats: &Arc<Semaphore>,
 ) -> Result<(), BotError> {
     let resp = bot.open_event_stream().await?;
     println!("event stream open");
@@ -92,7 +109,7 @@ async fn event_loop(
                         continue;
                     };
                     let c: Challenge = serde_json::from_value(payload.clone())?;
-                    on_challenge(bot, &c).await;
+                    on_challenge(bot, &c, seats.available_permits() > 0).await;
                 }
                 Some("gameStart") => {
                     let Some(payload) = v.get("game") else {
@@ -108,7 +125,11 @@ async fn event_loop(
                     let bot = Arc::clone(bot);
                     let engine = Arc::clone(engine);
                     let our_id = our_id.to_string();
+                    // A game that has started is played even when the seats are
+                    // taken: two challenges may have been accepted at once.
+                    let seat = Arc::clone(seats).try_acquire_owned();
                     tokio::spawn(async move {
+                        let _seat = seat;
                         if let Err(e) = game::play_game(bot, engine, our_id, game_id.clone()).await
                         {
                             eprintln!("[{game_id}] game task failed: {e}");
@@ -136,7 +157,7 @@ async fn event_loop(
 /// Challenge policy (iron rule 6 — bot etiquette): accept standard-variant
 /// challenges, decline everything else with an honest reason. Rated standard
 /// challenges are the ELO measurement vehicle, so they are accepted.
-async fn on_challenge(bot: &BotClient, c: &Challenge) {
+async fn on_challenge(bot: &BotClient, c: &Challenge, free: bool) {
     let who = c
         .challenger
         .as_ref()
@@ -145,7 +166,15 @@ async fn on_challenge(bot: &BotClient, c: &Challenge) {
             None => u.id.clone(),
         })
         .unwrap_or_else(|| "<open>".to_string());
-    if c.variant.key == "standard" {
+    if !free {
+        println!(
+            "declining challenge {} from {who}: all seats are taken",
+            c.id
+        );
+        if let Err(e) = bot.decline_challenge(&c.id, "later").await {
+            eprintln!("decline {} failed: {e}", c.id);
+        }
+    } else if c.variant.key == "standard" {
         println!(
             "accepting challenge {} from {who} (rated={}, speed={})",
             c.id, c.rated, c.speed

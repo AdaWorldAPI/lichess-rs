@@ -1,0 +1,388 @@
+//! Search — Stockfish's search as ported in `stockfish_rs::sf`, playing on the
+//! clock and thinking ahead on the opponent's time (`stockfish_rs::ahead`).
+//!
+//! Every game has a thread of its own that owns the engine. On our turn it
+//! searches for as long as the clock allows. After that it goes on by itself:
+//! it plays our move, fills the lanes with what may come next, and is stopped by
+//! the next turn.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use engine_adapter::shakmaty as lichess_shakmaty;
+use engine_adapter::{Engine, Game, Turn};
+use stockfish_rs::ahead::Ahead;
+use stockfish_rs::net::loader::Network;
+use stockfish_rs::sf::bench::position;
+use stockfish_rs::sf::play::STARTPOS;
+use stockfish_rs::sf::timeman::Limits;
+use stockfish_rs::sf::types::Move;
+
+use crate::{load_net, uci_move, L1Error};
+
+/// What one move takes on its way to lichess and back, in milliseconds.
+const MOVE_OVERHEAD: i64 = 300;
+/// The time for a move without a clock, and the most for one with days left.
+const UNTIMED_MS: i64 = 5_000;
+/// Above this a clock is a correspondence clock.
+const HOURS_3_MS: u64 = 3 * 3_600_000;
+/// The search recurses deeply.
+const STACK: usize = 64 << 20;
+
+/// The searching engine.
+pub struct Search {
+    net: Arc<Network>,
+    /// MiB of the transposition table of each game.
+    table_mb: usize,
+    /// Whether to think on the opponent's time.
+    ahead: bool,
+    /// The milliseconds of every move to keep for its way to the server.
+    pub move_overhead: i64,
+}
+
+impl Search {
+    /// Load the net from `$STOCKFISH_NET`. Each game gets a table of
+    /// `$STOCKFISH_HASH_MB` MiB, 64 if unset; `$STOCKFISH_PONDER=0` turns
+    /// thinking on the opponent's time off.
+    pub fn from_env() -> Result<Self, L1Error> {
+        let table_mb = std::env::var("STOCKFISH_HASH_MB").ok();
+        Ok(Self::new(
+            load_net()?,
+            table_mb.and_then(|mb| mb.parse().ok()).unwrap_or(64),
+            std::env::var("STOCKFISH_PONDER").as_deref() != Ok("0"),
+        ))
+    }
+
+    pub fn new(net: Network, table_mb: usize, ahead: bool) -> Self {
+        Search {
+            net: Arc::new(net),
+            table_mb,
+            ahead,
+            move_overhead: MOVE_OVERHEAD,
+        }
+    }
+    fn game(&self, ahead: bool) -> SearchGame {
+        let net = Arc::clone(&self.net);
+        SearchGame::begin(net, self.table_mb, ahead, self.move_overhead)
+    }
+}
+
+impl Engine for Search {
+    /// One position without a game or a clock.
+    fn best_move(&self, pos: &lichess_shakmaty::Chess) -> Option<lichess_shakmaty::Move> {
+        use lichess_shakmaty::{fen::Fen, EnPassantMode};
+        let initial_fen = Fen::from_position(pos, EnPassantMode::Legal).to_string();
+        self.game(false).play(&Turn {
+            initial_fen,
+            moves: Vec::new(),
+            pos: pos.clone(),
+            clock: None,
+        })
+    }
+
+    fn name(&self) -> &str {
+        "stockfish-rs-search"
+    }
+
+    fn new_game(self: Arc<Self>) -> Box<dyn Game> {
+        Box::new(self.game(self.ahead))
+    }
+}
+
+/// A turn for the thread, and where the answer goes.
+type Request = (Turn, Sender<Option<String>>);
+
+/// One game: the caller's end of its thread.
+struct SearchGame {
+    turns: Option<Sender<Request>>,
+    /// Ends the thinking between two turns. Raised by the caller before it sends,
+    /// lowered by the thread once it has the turn.
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SearchGame {
+    fn begin(net: Arc<Network>, table_mb: usize, ahead: bool, overhead: i64) -> Self {
+        let (turns, inbox) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("game".into())
+            .stack_size(STACK)
+            .spawn(move || {
+                let set_up = |turn: &Turn| Table::set_up(&net, table_mb, overhead, turn);
+                run(set_up, ahead, &inbox, &flag);
+            })
+            .expect("a thread for the game");
+        SearchGame {
+            turns: Some(turns),
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Game for SearchGame {
+    fn play(&mut self, turn: &Turn) -> Option<lichess_shakmaty::Move> {
+        let (answer, wait) = channel();
+        self.stop.store(true, Relaxed);
+        self.turns.as_ref()?.send((turn.clone(), answer)).ok()?;
+        uci_move(&wait.recv().ok()??, &turn.pos)
+    }
+}
+
+impl Drop for SearchGame {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        drop(self.turns.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The game's thread.
+fn run<'n>(
+    set_up: impl Fn(&Turn) -> Option<Table<'n>>,
+    ahead: bool,
+    turns: &Receiver<Request>,
+    stop: &AtomicBool,
+) {
+    let mut table: Option<Table> = None;
+    loop {
+        let next = match turns.try_recv() {
+            Err(TryRecvError::Empty) => {
+                if let Some(table) = table.as_mut().filter(|_| ahead) {
+                    table.engine.grow(stop);
+                }
+                turns.recv().ok()
+            }
+            received => received.ok(),
+        };
+        let Some((turn, answer)) = next else {
+            return;
+        };
+        stop.store(false, Relaxed);
+        let current = match table.take() {
+            Some(t) => t.follow(&turn),
+            None => None,
+        };
+        let begun = current.or_else(|| set_up(&turn));
+        let best = begun.and_then(|mut t| {
+            let best = t.move_for(&turn, stop);
+            table = Some(t);
+            best
+        });
+        let _ = answer.send(best);
+    }
+}
+
+/// The engine and the moves of the game it has seen.
+struct Table<'n> {
+    engine: Ahead<'n>,
+    initial_fen: String,
+    moves: Vec<String>,
+}
+
+impl<'n> Table<'n> {
+    fn set_up(net: &'n Network, table_mb: usize, overhead: i64, turn: &Turn) -> Option<Self> {
+        let fen = match turn.initial_fen.as_str() {
+            "startpos" | "" => STARTPOS,
+            fen => fen,
+        };
+        let line = format!("{fen} moves {}", turn.moves.join(" "));
+        let game = position(&line, false)
+            .map_err(|e| eprintln!("the engine refuses {line:?}: {e}"))
+            .ok()?;
+        let mut engine = Ahead::new(net, table_mb, game);
+        engine.set_move_overhead(overhead);
+        Some(Table {
+            engine,
+            initial_fen: turn.initial_fen.clone(),
+            moves: turn.moves.clone(),
+        })
+    }
+
+    /// Play what is new in `turn`, or give up when it is another game or moves
+    /// were taken back.
+    fn follow(mut self, turn: &Turn) -> Option<Self> {
+        let new = turn.moves.strip_prefix(self.moves.as_slice())?;
+        if turn.initial_fen != self.initial_fen {
+            return None;
+        }
+        for uci in new {
+            let m = self.find(uci)?;
+            self.engine.advance(m);
+        }
+        self.moves.clone_from(&turn.moves);
+        Some(self)
+    }
+
+    /// The legal move that UCI writes as `uci`.
+    fn find(&self, uci: &str) -> Option<Move> {
+        let game = self.engine.game();
+        let mut legal = game.legal_moves().into_iter();
+        legal.find(|&m| self.write(m) == uci)
+    }
+
+    fn write(&self, m: Move) -> String {
+        let m = self.engine.game().board_move(m);
+        m.to_uci(shakmaty::CastlingMode::Standard).to_string()
+    }
+
+    /// Search for our move and play it.
+    fn move_for(&mut self, turn: &Turn, stop: &AtomicBool) -> Option<String> {
+        let best = self.engine.go(limits(turn), stop).best_move;
+        if best == Move::NONE {
+            return None;
+        }
+        let uci = self.write(best);
+        self.engine.advance(best);
+        self.moves.push(uci.clone());
+        Some(uci)
+    }
+}
+
+/// The clock as the search wants it.
+fn limits(turn: &Turn) -> Limits {
+    match (turn.clock, turn.own_clock()) {
+        (Some(clocks), Some(own)) if own.left < HOURS_3_MS => Limits {
+            // A clock at zero would mean "no limit".
+            time: clocks.map(|c| (c.left as i64).max(1)),
+            inc: clocks.map(|c| c.increment as i64),
+            ..Limits::default()
+        },
+        _ => Limits {
+            move_time: UNTIMED_MS,
+            ..Limits::default()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_adapter::Clock;
+    use lichess_shakmaty::{uci::UciMove, Position as _};
+    use std::time::{Duration, Instant};
+
+    fn net() -> Option<Network> {
+        if std::env::var("STOCKFISH_NET").is_err() {
+            eprintln!("SKIP: STOCKFISH_NET is unset");
+            return None;
+        }
+        Some(load_net().expect("the net loads"))
+    }
+
+    fn turn(moves: &[String], left: u64) -> Turn {
+        let mut pos = lichess_shakmaty::Chess::default();
+        for uci in moves {
+            let m = uci.parse::<UciMove>().unwrap().to_move(&pos).unwrap();
+            pos.play_unchecked(m);
+        }
+        let clock = Clock { left, increment: 0 };
+        Turn {
+            initial_fen: "startpos".into(),
+            moves: moves.to_vec(),
+            pos,
+            clock: Some([clock; 2]),
+        }
+    }
+
+    fn list(moves: &str) -> Vec<String> {
+        moves.split_whitespace().map(String::from).collect()
+    }
+
+    /// A whole opening on a short clock, thinking on the other side's time: every
+    /// answer is legal and in time, and a new turn ends the thinking at once.
+    #[test]
+    fn it_plays_a_game_on_the_clock_and_stops_thinking_when_it_has_to_move() {
+        let Some(net) = net() else { return };
+        let mut game = Arc::new(Search::new(net, 16, true)).new_game();
+        let mut moves = Vec::new();
+        for _ in 0..8 {
+            // The opponent plays the first legal move after thinking a little.
+            std::thread::sleep(Duration::from_millis(150));
+            let t = turn(&moves, 10_000);
+            let first = t.pos.legal_moves()[0];
+            moves.push(
+                first
+                    .to_uci(lichess_shakmaty::CastlingMode::Standard)
+                    .to_string(),
+            );
+            let t = turn(&moves, 10_000);
+            let begun = Instant::now();
+            let m = game.play(&t).expect("the game goes on");
+            assert!(
+                begun.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                begun.elapsed()
+            );
+            assert!(t.pos.legal_moves().contains(&m));
+            moves.push(
+                m.to_uci(lichess_shakmaty::CastlingMode::Standard)
+                    .to_string(),
+            );
+        }
+        let begun = Instant::now();
+        drop(game);
+        assert!(begun.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Mate in one is played, there is no move after mate, and a takeback or a
+    /// game picked up in the middle starts over from the moves given.
+    #[test]
+    fn it_follows_the_moves_it_is_given() {
+        let Some(net) = net() else { return };
+        let mut game = Arc::new(Search::new(net, 16, true)).new_game();
+        let to_mate = list("e2e4 e7e5 d1h5 b8c6 f1c4 g8f6");
+        let mate = |m: lichess_shakmaty::Move| m.to_string();
+        let played = game.play(&turn(&to_mate, 5_000)).map(mate);
+        assert_eq!(played.as_deref(), Some("Qh5xf7"));
+        let mated = [to_mate.clone(), list("h5f7")].concat();
+        assert_eq!(game.play(&turn(&mated, 5_000)), None);
+        // Two moves back: Black to move is not mated and defends f7.
+        let back = game.play(&turn(&to_mate[..5], 5_000)).expect("a move");
+        assert!(turn(&to_mate[..5], 1).pos.legal_moves().contains(&back));
+        let again = game.play(&turn(&to_mate, 5_000)).map(mate);
+        assert_eq!(again.as_deref(), Some("Qh5xf7"));
+    }
+
+    #[test]
+    fn castling_goes_both_ways_through_the_bridge() {
+        let Some(net) = net() else { return };
+        let net = Arc::new(net);
+        let moves = list("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 e1g1 g8f6");
+        let t = turn(&moves, 1_000);
+        let mut table = Table::set_up(&net, 1, 0, &t).expect("a legal line");
+        let castles = list("d2d3 e8g8");
+        let after = turn(&[moves, castles].concat(), 1_000);
+        table = table.follow(&after).expect("the game goes on");
+        let fen = table.engine.game().fen();
+        assert!(fen.starts_with("r1bq1rk1/pppp1ppp/2n2n2/"), "{fen}");
+    }
+
+    #[test]
+    fn the_clock_becomes_limits() {
+        let mut t = turn(&[], 60_000);
+        let clocks = [(60_000, 2_000), (0, 2_000)];
+        t.clock = Some(clocks.map(|(left, increment)| Clock { left, increment }));
+        let l = limits(&t);
+        assert_eq!((l.time, l.inc, l.move_time), ([60_000, 1], [2_000; 2], 0));
+        for clock in [
+            None,
+            Some(
+                [Clock {
+                    left: HOURS_3_MS,
+                    increment: 0,
+                }; 2],
+            ),
+        ] {
+            t.clock = clock;
+            let l = limits(&t);
+            assert_eq!((l.time, l.move_time), ([0; 2], UNTIMED_MS));
+        }
+    }
+}
