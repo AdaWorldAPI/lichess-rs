@@ -15,7 +15,7 @@ engine-adapter = { path = "../engine-adapter" }
 # Registry shakmaty, same pin + rationale as engine-adapter (the two crates
 # must share one shakmaty so `Chess`/`Move` flow across the Engine trait).
 shakmaty = "=0.30.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 # rustls ONLY (never native-tls/openssl) — matches the sibling stockfish-web
 # convention; "stream" for the long-lived ndjson connections.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
@@ -23,3 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # StreamExt over reqwest::Response::bytes_stream for the ndjson line loop.
 futures-util = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+# The integration test is a small lichess server on a local port.
+tokio = { version = "1", features = ["net", "io-util"] }

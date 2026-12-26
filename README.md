@@ -32,7 +32,7 @@ and a rating deviation, or it does not get made.
         │  api.rs   typed stream shapes │  /api/stream/event → accept standard
         │  game.rs  per-game task       │  challenges → per-game stream →
         │  main.rs  challenge policy    │  position replay (shakmaty) →
-        └───────────────┬───────────────┘  Engine::best_move → POST move
+        └───────────────┬───────────────┘  Game::play → POST move
                         │ Arc<dyn Engine + Send + Sync>
         ┌───────────────┴───────────────┐
         │  crates/engine-adapter (lib)  │  the Engine trait
@@ -41,16 +41,20 @@ and a rating deviation, or it does not get made.
                         │ detached (excluded) crate, sibling checkouts
         ┌───────────────┴───────────────────────────┐
         │  crates/engine-adapter-stockfish           │
+        │  Search = Stockfish's search on the clock, │
+        │    thinking ahead on the opponent's time   │
         │  L1Static = argmax mover-POV static NNUE   │
-        │  eval: -evaluate(net, pos.play(m))         │
+        │    eval: -evaluate(net, pos.play(m))       │
         │  (stockfish-rs → shakmaty fork + ndarray)  │
         └────────────────────────────────────────────┘
 ```
 
 The engine ladder starts at a known floor and climbs: `MaterialGreedy` (toy)
-→ `L1Static` (static NNUE eval, no search) → `stockfish_rs::search` (negamax
-+ quiescence, already shipped upstream) → the upstream heuristic stack as it
-lands. Each rung gets its own BOT-account measurement window.
+→ `L1Static` (static NNUE eval, no search) → `Search` (Stockfish's search as
+ported in `stockfish_rs::sf`, with `stockfish_rs::ahead` on the opponent's
+time). Each rung gets its own BOT-account measurement window. Two rungs can be
+compared offline first:
+`cargo run --release --example match -- ahead search 24 10`.
 
 - **Token**: `LICHESS_BOT_TOKEN` env var, scope `bot:play`, never committed.
 - **Etiquette** (iron rule 6): long-lived streams (never polling), bounded
@@ -113,7 +117,7 @@ and re-validates the returned move against the caller's position.
 ## Deploying (Railway)
 
 `deploy/Dockerfile` builds `lichess-bot-stockfish`, the bot loop driving the
-NNUE `L1Static` engine. It clones the four siblings next to this repo, fetches
+`Search` engine. It clones the four siblings next to this repo, fetches
 the public net `nn-1b6a82263149.nnue` from `NET_URL` and checks its sha256. The
 image is a worker: it serves no HTTP port.
 
@@ -121,6 +125,19 @@ On the Railway service: Dockerfile path `deploy/Dockerfile`, and one secret,
 `LICHESS_BOT_TOKEN` (a `bot:play` token of an upgraded BOT account). Without
 the token the bot exits at start-up with a config error, so set it before the
 first deploy.
+
+Every game in progress keeps one core busy, on the opponent's time as well.
+These variables are optional:
+
+- `LICHESS_MAX_GAMES`: games at once, 2 by default. Further challenges are
+  declined with "later".
+- `STOCKFISH_PONDER=0`: do not think on the opponent's time.
+- `STOCKFISH_HASH_MB`: the transposition table of each game, 64 by default.
+- `STOCKFISH_ENGINE=static`: play `L1Static` instead.
+
+The engine is compiled for the CPU of the machine that builds the image
+(`crates/engine-adapter-stockfish/.cargo/config.toml`); it does not start on an
+older one.
 
 The plain `lichess-bot` binary in the default workspace still plays the toy
 `MaterialGreedy`; both binaries share `lichess_bot::run(engine)`.
