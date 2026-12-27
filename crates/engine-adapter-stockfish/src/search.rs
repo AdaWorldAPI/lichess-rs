@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use engine_adapter::shakmaty as lichess_shakmaty;
 use engine_adapter::{Engine, Game, Turn};
 use stockfish_rs::ahead::Ahead;
+use stockfish_rs::bold::Temper;
 use stockfish_rs::net::loader::Network;
 use stockfish_rs::sf::bench::position;
 use stockfish_rs::sf::play::STARTPOS;
@@ -40,19 +41,27 @@ pub struct Search {
     ahead: bool,
     /// The milliseconds of every move to keep for its way to the server.
     pub move_overhead: i64,
+    /// What a move may cost, in the search's units (a pawn is 208), to be played
+    /// for development, tempo and space instead of its score; 0 for never. See
+    /// [`stockfish_rs::bold`].
+    pub stake: i32,
 }
 
 impl Search {
     /// Load the net from `$STOCKFISH_NET`. Each game gets a table of
     /// `$STOCKFISH_HASH_MB` MiB, 64 if unset; `$STOCKFISH_PONDER=0` turns
-    /// thinking on the opponent's time off.
+    /// thinking on the opponent's time off, and `$STOCKFISH_STAKE` sets
+    /// [`stake`](Self::stake), 0 if unset.
     pub fn from_env() -> Result<Self, L1Error> {
         let table_mb = std::env::var("STOCKFISH_HASH_MB").ok();
-        Ok(Self::new(
+        let mut search = Self::new(
             load_net()?,
             table_mb.and_then(|mb| mb.parse().ok()).unwrap_or(64),
             std::env::var("STOCKFISH_PONDER").as_deref() != Ok("0"),
-        ))
+        );
+        let stake = std::env::var("STOCKFISH_STAKE").ok();
+        search.stake = stake.and_then(|s| s.parse().ok()).unwrap_or(0);
+        Ok(search)
     }
 
     pub fn new(net: Network, table_mb: usize, ahead: bool) -> Self {
@@ -61,11 +70,12 @@ impl Search {
             table_mb,
             ahead,
             move_overhead: MOVE_OVERHEAD,
+            stake: 0,
         }
     }
     fn game(&self, ahead: bool) -> SearchGame {
         let net = Arc::clone(&self.net);
-        SearchGame::begin(net, self.table_mb, ahead, self.move_overhead)
+        SearchGame::begin(net, self.table_mb, ahead, self.move_overhead, self.stake)
     }
 }
 
@@ -104,7 +114,7 @@ struct SearchGame {
 }
 
 impl SearchGame {
-    fn begin(net: Arc<Network>, table_mb: usize, ahead: bool, overhead: i64) -> Self {
+    fn begin(net: Arc<Network>, table_mb: usize, ahead: bool, overhead: i64, stake: i32) -> Self {
         let (turns, inbox) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
@@ -112,7 +122,7 @@ impl SearchGame {
             .name("game".into())
             .stack_size(STACK)
             .spawn(move || {
-                let set_up = |turn: &Turn| Table::set_up(&net, table_mb, overhead, turn);
+                let set_up = |turn: &Turn| Table::set_up(&net, table_mb, overhead, stake, turn);
                 run(set_up, ahead, &inbox, &flag);
             })
             .expect("a thread for the game");
@@ -187,7 +197,13 @@ struct Table<'n> {
 }
 
 impl<'n> Table<'n> {
-    fn set_up(net: &'n Network, table_mb: usize, overhead: i64, turn: &Turn) -> Option<Self> {
+    fn set_up(
+        net: &'n Network,
+        table_mb: usize,
+        overhead: i64,
+        stake: i32,
+        turn: &Turn,
+    ) -> Option<Self> {
         let fen = match turn.initial_fen.as_str() {
             "startpos" | "" => STARTPOS,
             fen => fen,
@@ -198,6 +214,11 @@ impl<'n> Table<'n> {
             .ok()?;
         let mut engine = Ahead::new(net, table_mb, game);
         engine.set_move_overhead(overhead);
+        engine.temper = Temper {
+            stake,
+            drive: true,
+            horizon: 0,
+        };
         Some(Table {
             engine,
             initial_fen: turn.initial_fen.clone(),
@@ -356,7 +377,7 @@ mod tests {
         let net = Arc::new(net);
         let moves = list("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 e1g1 g8f6");
         let t = turn(&moves, 1_000);
-        let mut table = Table::set_up(&net, 1, 0, &t).expect("a legal line");
+        let mut table = Table::set_up(&net, 1, 0, 0, &t).expect("a legal line");
         let castles = list("d2d3 e8g8");
         let after = turn(&[moves, castles].concat(), 1_000);
         table = table.follow(&after).expect("the game goes on");
@@ -384,5 +405,17 @@ mod tests {
             let l = limits(&t);
             assert_eq!((l.time, l.move_time), ([0; 2], UNTIMED_MS));
         }
+    }
+
+    /// The stake reaches the engine of the game, and is off unless it is set.
+    #[test]
+    fn the_stake_reaches_the_engine() {
+        let Some(net) = net() else { return };
+        for stake in [0, 60] {
+            let t = turn(&[], 60_000);
+            let table = Table::set_up(&net, 1, 0, stake, &t).expect("a legal line");
+            assert_eq!(table.engine.temper.stake, stake);
+        }
+        assert_eq!(Search::new(net, 1, true).stake, 0);
     }
 }

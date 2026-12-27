@@ -133,6 +133,8 @@ These variables are optional:
   declined with "later".
 - `STOCKFISH_PONDER=0`: do not think on the opponent's time.
 - `STOCKFISH_HASH_MB`: the transposition table of each game, 64 by default.
+- `STOCKFISH_STAKE`: an experiment, 0 (off) by default. What a move may cost, a pawn
+  being 208, to be played for development, tempo and space. No gain was measured.
 - `STOCKFISH_ENGINE=static`: play `L1Static` instead.
 
 The engine is compiled for the CPU of the machine that builds the image

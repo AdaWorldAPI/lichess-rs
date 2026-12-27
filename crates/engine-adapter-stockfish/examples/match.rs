@@ -2,7 +2,7 @@
 //!
 //! `STOCKFISH_NET=... cargo run --release --example match -- [A] [B] [games] [seconds]`
 //! with `ahead` (the bot's engine), `search` (the same without thinking on the
-//! opponent's time) or `static`. Openings come in pairs, each played from both
+//! opponent's time), `bold:N` (`search` with a stake of N) or `static`. Openings come in pairs, each played from both
 //! sides. An unfinished game after 160 moves is a draw.
 
 use std::sync::Arc;
@@ -33,15 +33,19 @@ fn engine(kind: &str) -> Arc<dyn Engine + Send + Sync> {
         let path = std::env::var("STOCKFISH_NET").expect("STOCKFISH_NET names the net");
         std::fs::read(path).expect("the net")
     };
-    let search = |ahead| {
+    let search = |ahead, stake| {
         let net = Network::from_bytes(&net()).expect("a valid net");
         let mut search = Search::new(net, 32, ahead);
         search.move_overhead = 10; // There is no network in between.
+        search.stake = stake;
         search
     };
+    if let Some(stake) = kind.strip_prefix("bold:") {
+        return Arc::new(search(false, stake.parse().expect("a stake")));
+    }
     match kind {
-        "ahead" => Arc::new(search(true)),
-        "search" => Arc::new(search(false)),
+        "ahead" => Arc::new(search(true, 0)),
+        "search" => Arc::new(search(false, 0)),
         "static" => Arc::new(L1Static::from_bytes(&net()).expect("a valid net")),
         _ => panic!("no engine {kind:?}"),
     }
