@@ -377,7 +377,7 @@ mod tests {
         let net = Arc::new(net);
         let moves = list("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 e1g1 g8f6");
         let t = turn(&moves, 1_000);
-        let mut table = Table::set_up(&net, 1, 0, &t).expect("a legal line");
+        let mut table = Table::set_up(&net, 1, 0, 0, &t).expect("a legal line");
         let castles = list("d2d3 e8g8");
         let after = turn(&[moves, castles].concat(), 1_000);
         table = table.follow(&after).expect("the game goes on");
@@ -405,5 +405,17 @@ mod tests {
             let l = limits(&t);
             assert_eq!((l.time, l.move_time), ([0; 2], UNTIMED_MS));
         }
+    }
+
+    /// The stake reaches the engine of the game, and is off unless it is set.
+    #[test]
+    fn the_stake_reaches_the_engine() {
+        let Some(net) = net() else { return };
+        for stake in [0, 60] {
+            let t = turn(&[], 60_000);
+            let table = Table::set_up(&net, 1, 0, stake, &t).expect("a legal line");
+            assert_eq!(table.engine.temper.stake, stake);
+        }
+        assert_eq!(Search::new(net, 1, true).stake, 0);
     }
 }
