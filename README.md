@@ -134,6 +134,12 @@ These variables are optional:
 - `LICHESS_CHALLENGE=1`: when no game is on, challenge another bot of a similar rating to
   a rated game at 3+2. Off by default. At most `LICHESS_CHALLENGES_PER_DAY` times in 24
   hours, 20 unless set, and the same bot once.
+- `LICHESS_TOURNAMENT=id` or `id:team`: play in this arena tournament. Its organiser must
+  allow bots ("Bot players are allowed" on its page). The bot enters it as soon as it can, and
+  from 15 minutes before the start until the end it neither challenges nor accepts
+  challenges. A team battle needs the team as well, and the bot must be a member already:
+  sign in as the bot in a browser and join the team. Taking the variable away does not
+  withdraw the bot from a tournament it has entered; do that on the tournament's page.
 - `STOCKFISH_PONDER=0`: do not think on the opponent's time.
 - `STOCKFISH_HASH_MB`: the transposition table of each game, 64 by default.
 - `STOCKFISH_STAKE`: an experiment, 0 (off) by default. What a move may cost, a pawn

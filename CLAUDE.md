@@ -36,7 +36,9 @@ the measurement ledger + game-database layer. See `README.md`.
 6. **Bot etiquette.** Respect lichess API rate limits (long-lived streams,
    never polling; on HTTP 429 honor `Retry-After` before ANY further call;
    reconnect with bounded backoff). BOT account only — the client speaks
-   `/api/bot/*` + `/api/challenge/*` + `/api/account` exclusively; Board API
+   `/api/bot/*` + `/api/challenge/*` + `/api/account` + `/api/stream/event`, and
+   `/api/tournament/{id}` + its `/join` for an arena that allows bots (owner
+   decision, 2026-12-29), exclusively; Board API
    (`/api/board/*`) calls are forbidden in this codebase. Never masquerade as
    a human: no engine moves on a human account, ever.
 7. **Secrets via env only.** `LICHESS_BOT_TOKEN` (scope `bot:play`) comes

@@ -44,11 +44,11 @@ fn challenge(id: &str, variant: &str) -> String {
 async fn a_game_is_played_on_its_clock_and_a_full_house_declines() {
     // Read by the loop when it starts; this is the only test in the program.
     std::env::set_var("LICHESS_MAX_GAMES", "1");
-    let (base, event, line, mut posts) = server::start().await;
+    let (base, event, line, mut posts, _) = server::start().await;
     let turns = Arc::new(Mutex::new(Vec::new()));
     let bot = BotClient::with_base("no-token".into(), base);
     let engine = Arc::new(Recorder(Arc::clone(&turns)));
-    tokio::spawn(lichess_bot::run_with(bot, engine, None));
+    tokio::spawn(lichess_bot::run_with(bot, engine, None, None));
     let mut next = async || {
         let post = tokio::time::timeout(Duration::from_secs(10), posts.recv());
         post.await

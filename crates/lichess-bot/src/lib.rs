@@ -18,6 +18,7 @@
 pub mod api;
 pub mod game;
 pub mod seek;
+pub mod tournament;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use tokio::sync::Semaphore;
 pub use api::BotError;
 use api::{BotClient, Challenge, Declined, GameEventInfo, NdjsonLines};
 use seek::Seek;
+use tournament::Entry;
 
 /// Pauses before the account event stream is opened again, in seconds: the first one, twice
 /// as long after every stream that did not last, up to the last one. lichess asks for a
@@ -62,15 +64,17 @@ pub async fn run(engine: Arc<dyn Engine + Send + Sync>) -> Result<(), BotError> 
                 .to_string(),
         )
     })?;
-    run_with(BotClient::new(token), engine, Seek::from_env()).await
+    let entry = Entry::from_env()?;
+    run_with(BotClient::new(token), engine, Seek::from_env(), entry).await
 }
 
 /// [`run`] with a client of the caller's, such as one for a test server. With `seek` it
-/// challenges other bots when it has no game.
+/// challenges other bots when it has no game; with `entry` it plays in that tournament.
 pub async fn run_with(
     bot: BotClient,
     engine: Arc<dyn Engine + Send + Sync>,
     seek: Option<Seek>,
+    entry: Option<Entry>,
 ) -> Result<(), BotError> {
     let bot = Arc::new(bot);
     let mut refused = 0;
@@ -100,6 +104,10 @@ pub async fn run_with(
     if let Some(seek) = seek {
         let (bot, free) = (Arc::clone(&bot), Arc::clone(&seats));
         tokio::spawn(seek::seek_games(bot, free, max_games(), seek));
+    }
+    if let Some(entry) = entry {
+        let (bot, seats) = (Arc::clone(&bot), Arc::clone(&seats));
+        tokio::spawn(tournament::play(bot, seats, max_games(), entry));
     }
     loop {
         let begun = Instant::now();
@@ -170,7 +178,8 @@ async fn event_loop(
                     let engine = Arc::clone(engine);
                     let our_id = our_id.to_string();
                     // A game that has started is played even when the seats are
-                    // taken: two challenges may have been accepted at once.
+                    // taken: two challenges may have been accepted at once, and a
+                    // tournament keeps all of them.
                     let seat = Arc::clone(seats).try_acquire_owned();
                     tokio::spawn(async move {
                         let _seat = seat;

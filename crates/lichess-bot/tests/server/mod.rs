@@ -22,7 +22,16 @@ fn stream() -> (UnboundedSender<String>, Lines) {
     (tx, Arc::new(Mutex::new(Some(rx))))
 }
 
-async fn serve(mut socket: TcpStream, events: Lines, game: Lines, posts: UnboundedSender<String>) {
+/// What the server says about the tournament `t1`.
+type Arena = Arc<Mutex<String>>;
+
+async fn serve(
+    mut socket: TcpStream,
+    events: Lines,
+    game: Lines,
+    posts: UnboundedSender<String>,
+    arena: Arena,
+) {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -60,9 +69,11 @@ async fn serve(mut socket: TcpStream, events: Lines, game: Lines, posts: Unbound
         let form = String::from_utf8(form).unwrap();
         let _ = posts.send(format!("{request} {form}").trim_end().to_string());
     }
+    let arena = arena.lock().unwrap().clone();
     let (status, body) = match request.as_str() {
         "GET /api/bot/online?nb=100" => ("200 OK", BOTS),
         "POST /api/challenge/tired" => ("429 Too Many Requests", "{}"),
+        "GET /api/tournament/t1" => ("200 OK", arena.as_str()),
         _ => ("200 OK", r#"{"id":"us","username":"Us","ok":true}"#),
     };
     let answer = format!(
@@ -72,23 +83,28 @@ async fn serve(mut socket: TcpStream, events: Lines, game: Lines, posts: Unbound
     let _ = socket.write_all(answer.as_bytes()).await;
 }
 
-/// Start the server; what the bot posts arrives in the last part, with its form.
+/// Start the server; what the bot posts arrives in the fourth part, with its form.
+/// The last part is what it says about the tournament.
 pub async fn start() -> (
     String,
     UnboundedSender<String>,
     UnboundedSender<String>,
     UnboundedReceiver<String>,
+    Arena,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (event, events) = stream();
     let (line, game) = stream();
     let (posted, posts) = unbounded_channel();
+    let arena = Arena::default();
+    let says = Arc::clone(&arena);
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
-            tokio::spawn(serve(socket, events.clone(), game.clone(), posted.clone()));
+            let (events, game) = (events.clone(), game.clone());
+            tokio::spawn(serve(socket, events, game, posted.clone(), arena.clone()));
         }
     });
-    (base, event, line, posts)
+    (base, event, line, posts, says)
 }
