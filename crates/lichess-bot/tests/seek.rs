@@ -11,7 +11,7 @@ mod server;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn it_challenges_when_idle_and_stops_when_refused() {
-    let (base, event, line, mut posts) = server::start().await;
+    let (base, event, line, mut posts, _) = server::start().await;
     let ms = Duration::from_millis;
     let seek = Seek {
         per_day: 20,
@@ -24,6 +24,7 @@ async fn it_challenges_when_idle_and_stops_when_refused() {
         bot,
         Arc::new(MaterialGreedy),
         Some(seek),
+        None,
     ));
     // The next request within this time.
     let mut within = async |time| tokio::time::timeout(ms(time), posts.recv()).await.ok()?;

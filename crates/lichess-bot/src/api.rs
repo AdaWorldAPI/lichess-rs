@@ -3,7 +3,7 @@
 //!
 //! Scope, deliberately (same bright line as the stockfish-web feasibility
 //! memo): this module only ever talks to `/api/account`, `/api/stream/event`,
-//! `/api/bot/*`, and `/api/challenge/*`. There is no code path that could be
+//! `/api/bot/*`, `/api/challenge/*`, and `/api/tournament/{id}` with its `/join`. There is no code path that could be
 //! pointed at a human account's games — engine assistance is permitted ONLY
 //! through a BOT account. Do not add Board API (`/api/board/*`) calls here.
 //!
@@ -194,6 +194,16 @@ impl Default for Perf {
     }
 }
 
+/// What `GET /api/tournament/{id}` says about an arena, as far as the bot needs it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Arena {
+    /// Only before the start.
+    pub seconds_to_start: Option<u64>,
+    pub is_finished: bool,
+    pub bots_allowed: bool,
+}
+
 // ── errors ──────────────────────────────────────────────────────────────────
 
 /// Bot-level error. Small on purpose; the loop's failure mode is
@@ -319,13 +329,13 @@ impl BotClient {
     /// `GET /api/account` — who are we (id drives color detection).
     pub async fn account(&self) -> Result<User, BotError> {
         let resp = self.get("/api/account").send().await?;
-        Ok(success("GET /api/account", resp)?.json().await?)
+        Ok(success("GET /api/account", resp).await?.json().await?)
     }
 
     /// `GET /api/bot/online`: the bots that are online, the first hundred.
     pub async fn online_bots(&self) -> Result<Vec<User>, BotError> {
         let resp = self.get("/api/bot/online?nb=100").send().await?;
-        let text = success("GET /api/bot/online", resp)?.text().await?;
+        let text = success("GET /api/bot/online", resp).await?.text().await?;
         let lines = text.lines().filter(|l| !l.trim().is_empty());
         Ok(lines.map(serde_json::from_str).collect::<Result<_, _>>()?)
     }
@@ -344,7 +354,26 @@ impl BotClient {
         ];
         let path = format!("/api/challenge/{username}");
         let resp = self.post(&path).form(&form).send().await?;
-        success(&format!("POST {path}"), resp)?;
+        success(&format!("POST {path}"), resp).await?;
+        Ok(())
+    }
+
+    /// `GET /api/tournament/{id}`: when an arena starts, and whether it is over.
+    pub async fn tournament(&self, id: &str) -> Result<Arena, BotError> {
+        let path = format!("/api/tournament/{id}");
+        let resp = self.get(&path).send().await?;
+        Ok(success(&format!("GET {path}"), resp).await?.json().await?)
+    }
+
+    /// `POST /api/tournament/{id}/join`, for a team in a team battle. The documentation asks
+    /// for a token with `tournament:write`; lichess's own code takes `bot:play` as well.
+    ///
+    /// TODO(probe-first): not yet sent to lichess.
+    pub async fn join_tournament(&self, id: &str, team: Option<&str>) -> Result<(), BotError> {
+        let path = format!("/api/tournament/{id}/join");
+        let form: Vec<_> = team.map(|team| ("team", team)).into_iter().collect();
+        let resp = self.post(&path).form(&form).send().await?;
+        success(&format!("POST {path}"), resp).await?;
         Ok(())
     }
 
@@ -352,7 +381,7 @@ impl BotClient {
     /// The caller owns line splitting + reconnect.
     pub async fn open_event_stream(&self) -> Result<reqwest::Response, BotError> {
         let resp = self.get("/api/stream/event").send().await?;
-        success("GET /api/stream/event", resp)
+        success("GET /api/stream/event", resp).await
     }
 
     /// `GET /api/bot/game/stream/{id}` — open the per-game stream.
@@ -431,15 +460,19 @@ impl BotClient {
 }
 
 /// The response, if it is one of success. For 429 how long to wait at least: the
-/// documentation asks for a minute, and a `Retry-After` counts when there is one.
-fn success(request: &str, resp: reqwest::Response) -> Result<reqwest::Response, BotError> {
+/// documentation asks for a minute, and a `Retry-After` counts when there is one. Any other
+/// refusal comes with the reason that lichess gives, or the beginning of it.
+async fn success(request: &str, resp: reqwest::Response) -> Result<reqwest::Response, BotError> {
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let after = resp.headers().get(reqwest::header::RETRY_AFTER);
         let after = after.and_then(|v| v.to_str().ok()?.parse().ok());
         return Err(BotError::TooMany(Duration::from_secs(after.unwrap_or(0))));
     }
     if !resp.status().is_success() {
-        return Err(BotError::Api(format!("{request}: {}", resp.status())));
+        let status = resp.status();
+        let reason: String = resp.text().await.unwrap_or_default();
+        let reason: String = reason.chars().take(200).collect();
+        return Err(BotError::Api(format!("{request}: {status} {reason}")));
     }
     Ok(resp)
 }
