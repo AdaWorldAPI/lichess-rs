@@ -17,6 +17,7 @@
 
 pub mod api;
 pub mod game;
+pub mod seek;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ use tokio::sync::Semaphore;
 
 pub use api::BotError;
 use api::{BotClient, Challenge, GameEventInfo, NdjsonLines};
+use seek::Seek;
 
 /// Reconnect backoff for the account event stream, seconds.
 const BACKOFF_SECS: [u64; 4] = [2, 4, 8, 16];
@@ -41,13 +43,15 @@ pub async fn run(engine: Arc<dyn Engine + Send + Sync>) -> Result<(), BotError> 
                 .to_string(),
         )
     })?;
-    run_with(BotClient::new(token), engine).await
+    run_with(BotClient::new(token), engine, Seek::from_env()).await
 }
 
-/// [`run`] with a client of the caller's, such as one for a test server.
+/// [`run`] with a client of the caller's, such as one for a test server. With `seek` it
+/// challenges other bots when it has no game.
 pub async fn run_with(
     bot: BotClient,
     engine: Arc<dyn Engine + Send + Sync>,
+    seek: Option<Seek>,
 ) -> Result<(), BotError> {
     let bot = Arc::new(bot);
     let account = bot.account().await?;
@@ -62,6 +66,10 @@ pub async fn run_with(
     // (iron rule 6: never hammer the endpoint).
     let mut backoff = 0usize;
     let seats = Arc::new(Semaphore::new(max_games()));
+    if let Some(seek) = seek {
+        let (bot, free) = (Arc::clone(&bot), Arc::clone(&seats));
+        tokio::spawn(seek::seek_games(bot, free, max_games(), seek));
+    }
     loop {
         match event_loop(&bot, &engine, &account.id, &seats).await {
             Ok(()) => {
@@ -109,6 +117,10 @@ async fn event_loop(
                         continue;
                     };
                     let c: Challenge = serde_json::from_value(payload.clone())?;
+                    // Our own challenges come back as events, too.
+                    if c.challenger.as_ref().is_some_and(|u| u.id == our_id) {
+                        continue;
+                    }
                     on_challenge(bot, &c, seats.available_permits() > 0).await;
                 }
                 Some("gameStart") => {

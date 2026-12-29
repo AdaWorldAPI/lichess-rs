@@ -131,6 +131,9 @@ These variables are optional:
 
 - `LICHESS_MAX_GAMES`: games at once, 2 by default. Further challenges are
   declined with "later".
+- `LICHESS_CHALLENGE=1`: when no game is on, challenge another bot of a similar rating to
+  a rated game at 3+2. Off by default. At most `LICHESS_CHALLENGES_PER_DAY` times in 24
+  hours, 20 unless set, and the same bot once.
 - `STOCKFISH_PONDER=0`: do not think on the opponent's time.
 - `STOCKFISH_HASH_MB`: the transposition table of each game, 64 by default.
 - `STOCKFISH_STAKE`: an experiment, 0 (off) by default. What a move may cost, a pawn
