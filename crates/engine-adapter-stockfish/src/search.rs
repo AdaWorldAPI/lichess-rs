@@ -6,14 +6,14 @@
 //! it plays our move, fills the lanes with what may come next, and is stopped by
 //! the next turn.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use engine_adapter::shakmaty as lichess_shakmaty;
 use engine_adapter::{Engine, Game, Turn};
-use stockfish_rs::ahead::Ahead;
+use stockfish_rs::ahead::{Ahead, Signal};
 use stockfish_rs::bold::Temper;
 use stockfish_rs::nnue::net::Net;
 use stockfish_rs::sf::bench::position;
@@ -42,6 +42,10 @@ pub struct Search {
     /// Whether to play the answer to a reply at once when it had a whole search while the
     /// opponent was thinking. Off only to measure what it brings.
     pub at_once: bool,
+    /// Whether such a search goes on to its end when the opponent plays its reply
+    /// meanwhile, instead of being cut off for a new one. Needs `at_once`. Off only to
+    /// measure what it brings.
+    pub go_on: bool,
     /// The milliseconds of every move to keep for its way to the server, less on a
     /// low clock (see [`overhead`]).
     pub move_overhead: i64,
@@ -74,6 +78,7 @@ impl Search {
             table_mb,
             ahead,
             at_once: true,
+            go_on: true,
             move_overhead: MOVE_OVERHEAD,
             stake: 0,
         }
@@ -85,6 +90,7 @@ impl Search {
             overhead: self.move_overhead,
             stake: self.stake,
             at_once: self.at_once,
+            go_on: self.go_on && self.at_once,
         };
         SearchGame::begin(net, ahead, how)
     }
@@ -119,6 +125,7 @@ struct How {
     overhead: i64,
     stake: i32,
     at_once: bool,
+    go_on: bool,
 }
 
 /// A turn for the thread, and where the answer goes.
@@ -127,28 +134,30 @@ type Request = (Turn, Sender<Option<String>>);
 /// One game: the caller's end of its thread.
 struct SearchGame {
     turns: Option<Sender<Request>>,
-    /// Ends the thinking between two turns. Raised by the caller before it sends,
-    /// lowered by the thread once it has the turn.
-    stop: Arc<AtomicBool>,
+    /// Ends the thinking between two turns. Told by the caller before it sends, cleared by
+    /// the thread once it has the turn.
+    signal: Arc<Signal>,
+    go_on: bool,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SearchGame {
     fn begin(net: Arc<Net>, ahead: bool, how: How) -> Self {
         let (turns, inbox) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
+        let signal = Arc::new(Signal::default());
+        let heard = Arc::clone(&signal);
         let thread = std::thread::Builder::new()
             .name("game".into())
             .stack_size(STACK)
             .spawn(move || {
                 let set_up = |turn: &Turn| Table::set_up(&net, how, turn);
-                run(set_up, ahead, &inbox, &flag);
+                run(set_up, ahead, &inbox, &heard);
             })
             .expect("a thread for the game");
         SearchGame {
             turns: Some(turns),
-            stop,
+            signal,
+            go_on: how.go_on,
             thread: Some(thread),
         }
     }
@@ -157,7 +166,10 @@ impl SearchGame {
 impl Game for SearchGame {
     fn play(&mut self, turn: &Turn) -> Option<lichess_shakmaty::Move> {
         let (answer, wait) = channel();
-        self.stop.store(true, Relaxed);
+        match turn.moves.last().filter(|_| self.go_on) {
+            Some(last) => self.signal.moved(last),
+            None => self.signal.stop(),
+        }
         self.turns.as_ref()?.send((turn.clone(), answer)).ok()?;
         uci_move(&wait.recv().ok()??, &turn.pos)
     }
@@ -165,7 +177,7 @@ impl Game for SearchGame {
 
 impl Drop for SearchGame {
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
+        self.signal.stop();
         drop(self.turns.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -178,14 +190,14 @@ fn run<'n>(
     set_up: impl Fn(&Turn) -> Option<Table<'n>>,
     ahead: bool,
     turns: &Receiver<Request>,
-    stop: &AtomicBool,
+    signal: &Signal,
 ) {
     let mut table: Option<Table> = None;
     loop {
         let next = match turns.try_recv() {
             Err(TryRecvError::Empty) => {
                 if let Some(table) = table.as_mut().filter(|_| ahead) {
-                    table.engine.grow(stop);
+                    table.engine.grow_until(signal);
                 }
                 turns.recv().ok()
             }
@@ -194,14 +206,14 @@ fn run<'n>(
         let Some((turn, answer)) = next else {
             return;
         };
-        stop.store(false, Relaxed);
+        signal.clear();
         let current = match table.take() {
             Some(t) => t.follow(&turn),
             None => None,
         };
         let begun = current.or_else(|| set_up(&turn));
         let best = begun.and_then(|mut t| {
-            let best = t.move_for(&turn, stop);
+            let best = t.move_for(&turn, signal.flag());
             table = Some(t);
             best
         });
@@ -356,6 +368,7 @@ mod tests {
             overhead: 0,
             stake,
             at_once: true,
+            go_on: true,
         }
     }
 
@@ -397,6 +410,54 @@ mod tests {
         let begun = Instant::now();
         drop(game);
         assert!(begun.elapsed() < Duration::from_millis(500));
+    }
+
+    /// A likely reply that had its search on the other side's time costs no time of ours,
+    /// unless that is switched off.
+    #[test]
+    fn a_prepared_answer_is_played_at_once() {
+        for at_once in [true, false] {
+            let Some(net) = net() else { return };
+            let how = How {
+                table_mb: 16,
+                at_once,
+                ..how(0)
+            };
+            let moves = list("e2e4 e7e5 g1f3 b8c6");
+            let begin = || {
+                let t = turn(&moves, 10_000);
+                let mut table = Table::set_up(&net, how, &t).unwrap();
+                table.move_for(&t, &AtomicBool::new(false)).unwrap();
+                // Long enough for the searches of all the likely replies.
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(2500));
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    table.engine.grow(&stop);
+                });
+                table
+            };
+            let (tx, rx) = channel();
+            std::thread::scope(|threads| {
+                let run = || {
+                    let mut table = begin();
+                    let reply = table.engine.ready().unwrap().0;
+                    let mut played = table.moves.clone();
+                    played.push(table.write(reply));
+                    let t = turn(&played, 10_000);
+                    table = table.follow(&t).unwrap();
+                    let begun = Instant::now();
+                    assert!(table.move_for(&t, &AtomicBool::new(false)).is_some());
+                    tx.send(begun.elapsed()).unwrap();
+                };
+                let thread = std::thread::Builder::new().stack_size(STACK);
+                thread.spawn_scoped(threads, run).unwrap();
+            });
+            let took = rx.recv().unwrap();
+            assert_eq!(took < Duration::from_millis(10), at_once, "{took:?}");
+        }
     }
 
     /// The reserve is full on a good clock or with an increment, and leaves a fifth of
