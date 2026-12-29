@@ -13,6 +13,8 @@
 //! `TODO(probe-first)` — this is a harness skeleton, not a claimed-working
 //! bot.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 
 /// Default Lichess API origin; configurable so tests can point the client at
@@ -140,12 +142,48 @@ impl GameState {
     }
 }
 
-/// `GET /api/account` — just enough to learn our own id for color detection.
-#[derive(Debug, Deserialize)]
-pub struct Account {
+/// `GET /api/account`, our own id for color detection, and a line of
+/// `GET /api/bot/online`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct User {
     pub id: String,
     #[serde(default)]
     pub username: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub perfs: Perfs,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub tos_violation: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Perfs {
+    #[serde(default)]
+    pub blitz: Perf,
+}
+
+/// A rating. `prov` only appears while it is provisional.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Perf {
+    pub games: u32,
+    pub rating: u32,
+    #[serde(default)]
+    pub prov: bool,
+}
+
+/// What lichess starts everybody with.
+impl Default for Perf {
+    fn default() -> Self {
+        Perf {
+            games: 0,
+            rating: 1500,
+            prov: true,
+        }
+    }
 }
 
 // ── errors ──────────────────────────────────────────────────────────────────
@@ -160,6 +198,8 @@ pub enum BotError {
     Http(String),
     /// Lichess answered with a non-success status.
     Api(String),
+    /// Lichess answered "too many requests"; wait at least this long, if it said so.
+    TooMany(Duration),
     /// A stream line did not parse as the expected JSON shape.
     Json(String),
     /// Local chess-logic failure (illegal move in stream, bad FEN).
@@ -172,6 +212,7 @@ impl std::fmt::Display for BotError {
             BotError::Config(m) => write!(f, "config error: {m}"),
             BotError::Http(m) => write!(f, "http error: {m}"),
             BotError::Api(m) => write!(f, "lichess api error: {m}"),
+            BotError::TooMany(_) => write!(f, "too many requests"),
             BotError::Json(m) => write!(f, "json error: {m}"),
             BotError::Game(m) => write!(f, "game error: {m}"),
         }
@@ -245,7 +286,11 @@ impl BotClient {
 
     pub fn with_base(token: String, base: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                // lichess may refuse requests that do not say what sends them.
+                .user_agent(concat!("lichess-bot/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("a client with only a name set"),
             token,
             base,
         }
@@ -264,15 +309,35 @@ impl BotClient {
     }
 
     /// `GET /api/account` — who are we (id drives color detection).
-    pub async fn account(&self) -> Result<Account, BotError> {
+    pub async fn account(&self) -> Result<User, BotError> {
         let resp = self.get("/api/account").send().await?;
-        if !resp.status().is_success() {
-            return Err(BotError::Api(format!(
-                "GET /api/account: {}",
-                resp.status()
-            )));
-        }
-        Ok(resp.json::<Account>().await?)
+        Ok(success("GET /api/account", resp)?.json().await?)
+    }
+
+    /// `GET /api/bot/online`: the bots that are online, the first hundred.
+    pub async fn online_bots(&self) -> Result<Vec<User>, BotError> {
+        let resp = self.get("/api/bot/online?nb=100").send().await?;
+        let text = success("GET /api/bot/online", resp)?.text().await?;
+        let lines = text.lines().filter(|l| !l.trim().is_empty());
+        Ok(lines.map(serde_json::from_str).collect::<Result<_, _>>()?)
+    }
+
+    /// `POST /api/challenge/{username}`: a rated game of standard chess. The clock is in
+    /// seconds, and seconds for every move. Not accepted, it expires after 20 seconds.
+    ///
+    /// TODO(probe-first): written from the API's documentation, not yet sent to lichess.
+    pub async fn challenge(&self, username: &str, clock: (u32, u32)) -> Result<(), BotError> {
+        let form = [
+            ("rated", "true".to_string()),
+            ("clock.limit", clock.0.to_string()),
+            ("clock.increment", clock.1.to_string()),
+            ("color", "random".to_string()),
+            ("variant", "standard".to_string()),
+        ];
+        let path = format!("/api/challenge/{username}");
+        let resp = self.post(&path).form(&form).send().await?;
+        success(&format!("POST {path}"), resp)?;
+        Ok(())
     }
 
     /// `GET /api/stream/event` — open the long-lived account event stream.
@@ -361,6 +426,20 @@ impl BotClient {
         }
         Ok(())
     }
+}
+
+/// The response, if it is one of success. For 429 how long to wait at least: the
+/// documentation asks for a minute, and a `Retry-After` counts when there is one.
+fn success(request: &str, resp: reqwest::Response) -> Result<reqwest::Response, BotError> {
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let after = resp.headers().get(reqwest::header::RETRY_AFTER);
+        let after = after.and_then(|v| v.to_str().ok()?.parse().ok());
+        return Err(BotError::TooMany(Duration::from_secs(after.unwrap_or(0))));
+    }
+    if !resp.status().is_success() {
+        return Err(BotError::Api(format!("{request}: {}", resp.status())));
+    }
+    Ok(resp)
 }
 
 #[cfg(test)]
