@@ -282,14 +282,18 @@ impl<'n> Table<'n> {
 
     /// Play the answer that is there already, or search for one.
     fn move_for(&mut self, turn: &Turn, stop: &AtomicBool) -> Option<String> {
-        let ready = self.engine.at_once().filter(|_| self.how.at_once);
+        let limits = limits(turn);
+        self.engine
+            .set_move_overhead(overhead(turn, self.how.overhead));
+        self.engine.set_clock(limits);
+        let ready = if self.how.at_once {
+            self.engine.at_once()
+        } else {
+            None
+        };
         let best = match ready {
             Some(answer) => answer.best_move,
-            None => {
-                let overhead = overhead(turn, self.how.overhead);
-                self.engine.set_move_overhead(overhead);
-                self.engine.go(limits(turn), stop).best_move
-            }
+            None => self.engine.go(limits, stop).best_move,
         };
         if best == Move::NONE {
             return None;
