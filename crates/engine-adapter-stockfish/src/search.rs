@@ -39,6 +39,9 @@ pub struct Search {
     table_mb: usize,
     /// Whether to think on the opponent's time.
     ahead: bool,
+    /// Whether to play the answer to a reply at once when it had a whole search while the
+    /// opponent was thinking. Off only to measure what it brings.
+    pub at_once: bool,
     /// The milliseconds of every move to keep for its way to the server, less on a
     /// low clock (see [`overhead`]).
     pub move_overhead: i64,
@@ -70,13 +73,20 @@ impl Search {
             net: Arc::new(net),
             table_mb,
             ahead,
+            at_once: true,
             move_overhead: MOVE_OVERHEAD,
             stake: 0,
         }
     }
     fn game(&self, ahead: bool) -> SearchGame {
         let net = Arc::clone(&self.net);
-        SearchGame::begin(net, self.table_mb, ahead, self.move_overhead, self.stake)
+        let how = How {
+            table_mb: self.table_mb,
+            overhead: self.move_overhead,
+            stake: self.stake,
+            at_once: self.at_once,
+        };
+        SearchGame::begin(net, ahead, how)
     }
 }
 
@@ -102,6 +112,15 @@ impl Engine for Search {
     }
 }
 
+/// How a game is played, see [`Search`].
+#[derive(Clone, Copy)]
+struct How {
+    table_mb: usize,
+    overhead: i64,
+    stake: i32,
+    at_once: bool,
+}
+
 /// A turn for the thread, and where the answer goes.
 type Request = (Turn, Sender<Option<String>>);
 
@@ -115,7 +134,7 @@ struct SearchGame {
 }
 
 impl SearchGame {
-    fn begin(net: Arc<Net>, table_mb: usize, ahead: bool, overhead: i64, stake: i32) -> Self {
+    fn begin(net: Arc<Net>, ahead: bool, how: How) -> Self {
         let (turns, inbox) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
@@ -123,7 +142,7 @@ impl SearchGame {
             .name("game".into())
             .stack_size(STACK)
             .spawn(move || {
-                let set_up = |turn: &Turn| Table::set_up(&net, table_mb, overhead, stake, turn);
+                let set_up = |turn: &Turn| Table::set_up(&net, how, turn);
                 run(set_up, ahead, &inbox, &flag);
             })
             .expect("a thread for the game");
@@ -193,19 +212,13 @@ fn run<'n>(
 /// The engine and the moves of the game it has seen.
 struct Table<'n> {
     engine: Ahead<'n>,
-    overhead: i64,
+    how: How,
     initial_fen: String,
     moves: Vec<String>,
 }
 
 impl<'n> Table<'n> {
-    fn set_up(
-        net: &'n Net,
-        table_mb: usize,
-        overhead: i64,
-        stake: i32,
-        turn: &Turn,
-    ) -> Option<Self> {
+    fn set_up(net: &'n Net, how: How, turn: &Turn) -> Option<Self> {
         let fen = match turn.initial_fen.as_str() {
             "startpos" | "" => STARTPOS,
             fen => fen,
@@ -214,15 +227,15 @@ impl<'n> Table<'n> {
         let game = position(&line, false)
             .map_err(|e| eprintln!("the engine refuses {line:?}: {e}"))
             .ok()?;
-        let mut engine = Ahead::new(net, table_mb, game);
+        let mut engine = Ahead::new(net, how.table_mb, game);
         engine.temper = Temper {
-            stake,
+            stake: how.stake,
             drive: true,
             horizon: 0,
         };
         Some(Table {
             engine,
-            overhead,
+            how,
             initial_fen: turn.initial_fen.clone(),
             moves: turn.moves.clone(),
         })
@@ -255,11 +268,17 @@ impl<'n> Table<'n> {
         m.to_uci(shakmaty::CastlingMode::Standard).to_string()
     }
 
-    /// Search for our move and play it.
+    /// Play the answer that is there already, or search for one.
     fn move_for(&mut self, turn: &Turn, stop: &AtomicBool) -> Option<String> {
-        let overhead = overhead(turn, self.overhead);
-        self.engine.set_move_overhead(overhead);
-        let best = self.engine.go(limits(turn), stop).best_move;
+        let ready = self.engine.at_once().filter(|_| self.how.at_once);
+        let best = match ready {
+            Some(answer) => answer.best_move,
+            None => {
+                let overhead = overhead(turn, self.how.overhead);
+                self.engine.set_move_overhead(overhead);
+                self.engine.go(limits(turn), stop).best_move
+            }
+        };
         if best == Move::NONE {
             return None;
         }
@@ -328,6 +347,15 @@ mod tests {
             moves: moves.to_vec(),
             pos,
             clock: Some([clock; 2]),
+        }
+    }
+
+    fn how(stake: i32) -> How {
+        How {
+            table_mb: 1,
+            overhead: 0,
+            stake,
+            at_once: true,
         }
     }
 
@@ -437,7 +465,7 @@ mod tests {
         let net = Arc::new(net);
         let moves = list("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 e1g1 g8f6");
         let t = turn(&moves, 1_000);
-        let mut table = Table::set_up(&net, 1, 0, 0, &t).expect("a legal line");
+        let mut table = Table::set_up(&net, how(0), &t).expect("a legal line");
         let castles = list("d2d3 e8g8");
         let after = turn(&[moves, castles].concat(), 1_000);
         table = table.follow(&after).expect("the game goes on");
@@ -473,7 +501,7 @@ mod tests {
         let Some(net) = net() else { return };
         for stake in [0, 60] {
             let t = turn(&[], 5_000);
-            let table = Table::set_up(&net, 1, 0, stake, &t).expect("a legal line");
+            let table = Table::set_up(&net, how(stake), &t).expect("a legal line");
             assert_eq!(table.engine.temper.stake, stake);
         }
         assert_eq!(Search::new(net, 1, true).stake, 0);
