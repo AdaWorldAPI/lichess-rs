@@ -1,6 +1,6 @@
 //! A match on the clock between two engines of this crate, for measuring.
 //!
-//! `STOCKFISH_NET=... cargo run --release --example match -- [A] [B] [games] [seconds]`
+//! `STOCKFISH_NET_2=... cargo run --release --example match -- [A] [B] [games] [seconds]`
 //! with `ahead` (the bot's engine), `search` (the same without thinking on the
 //! opponent's time), `bold:N` (`search` with a stake of N) or `static`. Openings come in pairs, each played from both
 //! sides. An unfinished game after 160 moves is a draw.
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use engine_adapter::shakmaty::{uci::UciMove, CastlingMode, Chess, Color, Outcome, Position};
 use engine_adapter::{Clock, Engine, Turn};
 use engine_adapter_stockfish::{L1Static, Search};
-use stockfish_rs::net::Network;
+use stockfish_rs::nnue::net::Net;
 
 const OPENINGS: [&str; 12] = [
     "e2e4 e7e5 g1f3 b8c6",
@@ -30,11 +30,11 @@ const OPENINGS: [&str; 12] = [
 
 fn engine(kind: &str) -> Arc<dyn Engine + Send + Sync> {
     let net = || {
-        let path = std::env::var("STOCKFISH_NET").expect("STOCKFISH_NET names the net");
+        let path = std::env::var("STOCKFISH_NET_2").expect("STOCKFISH_NET_2 names the net");
         std::fs::read(path).expect("the net")
     };
     let search = |ahead, stake| {
-        let net = Network::from_bytes(&net()).expect("a valid net");
+        let net = Net::from_bytes(&net()).expect("a valid net");
         let mut search = Search::new(net, 32, ahead);
         search.move_overhead = 10; // There is no network in between.
         search.stake = stake;

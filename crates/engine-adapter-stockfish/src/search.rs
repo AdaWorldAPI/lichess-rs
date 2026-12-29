@@ -15,7 +15,7 @@ use engine_adapter::shakmaty as lichess_shakmaty;
 use engine_adapter::{Engine, Game, Turn};
 use stockfish_rs::ahead::Ahead;
 use stockfish_rs::bold::Temper;
-use stockfish_rs::net::loader::Network;
+use stockfish_rs::nnue::net::Net;
 use stockfish_rs::sf::bench::position;
 use stockfish_rs::sf::play::STARTPOS;
 use stockfish_rs::sf::timeman::Limits;
@@ -34,7 +34,7 @@ const STACK: usize = 64 << 20;
 
 /// The searching engine.
 pub struct Search {
-    net: Arc<Network>,
+    net: Arc<Net>,
     /// MiB of the transposition table of each game.
     table_mb: usize,
     /// Whether to think on the opponent's time.
@@ -48,7 +48,7 @@ pub struct Search {
 }
 
 impl Search {
-    /// Load the net from `$STOCKFISH_NET`. Each game gets a table of
+    /// Load the net from `$STOCKFISH_NET_2`. Each game gets a table of
     /// `$STOCKFISH_HASH_MB` MiB, 64 if unset; `$STOCKFISH_PONDER=0` turns
     /// thinking on the opponent's time off, and `$STOCKFISH_STAKE` sets
     /// [`stake`](Self::stake), 0 if unset.
@@ -64,7 +64,7 @@ impl Search {
         Ok(search)
     }
 
-    pub fn new(net: Network, table_mb: usize, ahead: bool) -> Self {
+    pub fn new(net: Net, table_mb: usize, ahead: bool) -> Self {
         Search {
             net: Arc::new(net),
             table_mb,
@@ -114,7 +114,7 @@ struct SearchGame {
 }
 
 impl SearchGame {
-    fn begin(net: Arc<Network>, table_mb: usize, ahead: bool, overhead: i64, stake: i32) -> Self {
+    fn begin(net: Arc<Net>, table_mb: usize, ahead: bool, overhead: i64, stake: i32) -> Self {
         let (turns, inbox) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
@@ -198,7 +198,7 @@ struct Table<'n> {
 
 impl<'n> Table<'n> {
     fn set_up(
-        net: &'n Network,
+        net: &'n Net,
         table_mb: usize,
         overhead: i64,
         stake: i32,
@@ -289,9 +289,9 @@ mod tests {
     use lichess_shakmaty::{uci::UciMove, Position as _};
     use std::time::{Duration, Instant};
 
-    fn net() -> Option<Network> {
-        if std::env::var("STOCKFISH_NET").is_err() {
-            eprintln!("SKIP: STOCKFISH_NET is unset");
+    fn net() -> Option<Net> {
+        if std::env::var("STOCKFISH_NET_2").is_err() {
+            eprintln!("SKIP: STOCKFISH_NET_2 is unset");
             return None;
         }
         Some(load_net().expect("the net loads"))
@@ -358,16 +358,17 @@ mod tests {
     fn it_follows_the_moves_it_is_given() {
         let Some(net) = net() else { return };
         let mut game = Arc::new(Search::new(net, 16, true)).new_game();
+        // Not less: on a low clock the overhead leaves a millisecond to a move.
         let to_mate = list("e2e4 e7e5 d1h5 b8c6 f1c4 g8f6");
         let mate = |m: lichess_shakmaty::Move| m.to_string();
-        let played = game.play(&turn(&to_mate, 5_000)).map(mate);
+        let played = game.play(&turn(&to_mate, 60_000)).map(mate);
         assert_eq!(played.as_deref(), Some("Qh5xf7"));
         let mated = [to_mate.clone(), list("h5f7")].concat();
-        assert_eq!(game.play(&turn(&mated, 5_000)), None);
+        assert_eq!(game.play(&turn(&mated, 60_000)), None);
         // Two moves back: Black to move is not mated and defends f7.
-        let back = game.play(&turn(&to_mate[..5], 5_000)).expect("a move");
+        let back = game.play(&turn(&to_mate[..5], 60_000)).expect("a move");
         assert!(turn(&to_mate[..5], 1).pos.legal_moves().contains(&back));
-        let again = game.play(&turn(&to_mate, 5_000)).map(mate);
+        let again = game.play(&turn(&to_mate, 60_000)).map(mate);
         assert_eq!(again.as_deref(), Some("Qh5xf7"));
     }
 

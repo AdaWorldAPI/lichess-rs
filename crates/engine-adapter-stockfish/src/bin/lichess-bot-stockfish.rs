@@ -1,6 +1,6 @@
 //! The deployable bot: the lichess-bot event loop driving [`Search`], the
 //! Stockfish search on the NNUE net. Needs `LICHESS_BOT_TOKEN` (a `bot:play`
-//! token of an upgraded BOT account) and `STOCKFISH_NET` (path to the `.nnue`
+//! token of an upgraded BOT account) and `STOCKFISH_NET_2` (path to the `.nnue`
 //! file); both come from the environment and are never committed.
 //! `STOCKFISH_ENGINE=static` plays the old [`L1Static`], one move ahead without a
 //! search, the floor of the measurement ladder.

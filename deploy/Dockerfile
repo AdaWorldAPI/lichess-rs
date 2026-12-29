@@ -8,17 +8,17 @@
 # builder already carries the account's GitHub credential for the clones; no
 # token is passed into this build.
 #
-# The net (nn-1b6a82263149.nnue, a public Stockfish network) comes from
-# NET_URL at build time and is checked against its sha256. A failed fetch
+# The net (nn-36f9fbc7c134.nnue, a public Stockfish network) comes from
+# ENGINE_NET_URL at build time and is checked against its sha256. A failed fetch
 # fails the build: unlike stockfish-web, the bot has no eval-disabled mode.
 #
 # Runtime env:
 #   LICHESS_BOT_TOKEN  `bot:play` token of an upgraded BOT account (secret)
-#   STOCKFISH_NET      set below to the bundled net
+#   STOCKFISH_NET_2    set below to the bundled net
 #
 # Local build (from the lichess-rs repo root):
 #   docker build -f deploy/Dockerfile \
-#     --build-arg NET_URL=https://tests.stockfishchess.org/api/nn/nn-1b6a82263149.nnue \
+#     --build-arg ENGINE_NET_URL=https://tests.stockfishchess.org/api/nn/nn-36f9fbc7c134.nnue \
 #     -t lichess-bot .
 
 FROM rust:1.100-bookworm AS builder
@@ -46,10 +46,10 @@ RUN set -eu; \
     clone ndarray "$NDARRAY_REF"; \
     clone lance-graph "$LANCE_GRAPH_REF"
 
-ARG NET_URL="https://tests.stockfishchess.org/api/nn/nn-1b6a82263149.nnue"
-ARG NET_SHA256="1b6a82263149014349c94ea714d71e6b66f0308dc58a51995ca451779cb71616"
+ARG ENGINE_NET_URL="https://tests.stockfishchess.org/api/nn/nn-36f9fbc7c134.nnue"
+ARG NET_SHA256="36f9fbc7c134e5ab557ab187d80c688d64079380a2994bc875cd9733206df261"
 RUN set -eu; \
-    curl -fSL "$NET_URL" -o /net.nnue; \
+    curl -fSL "$ENGINE_NET_URL" -o /net.nnue; \
     echo "$NET_SHA256  /net.nnue" | sha256sum -c -
 
 WORKDIR /src/lichess-rs/crates/engine-adapter-stockfish
@@ -70,5 +70,5 @@ COPY --from=builder /net.nnue /app/net.nnue
 RUN useradd --system --uid 10001 --no-create-home appuser
 USER appuser
 
-ENV STOCKFISH_NET=/app/net.nnue
+ENV STOCKFISH_NET_2=/app/net.nnue
 CMD ["/app/lichess-bot-stockfish"]
