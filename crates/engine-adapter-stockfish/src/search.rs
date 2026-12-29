@@ -39,7 +39,8 @@ pub struct Search {
     table_mb: usize,
     /// Whether to think on the opponent's time.
     ahead: bool,
-    /// The milliseconds of every move to keep for its way to the server.
+    /// The milliseconds of every move to keep for its way to the server, less on a
+    /// low clock (see [`overhead`]).
     pub move_overhead: i64,
     /// What a move may cost, in the search's units (a pawn is 208), to be played
     /// for development, tempo and space instead of its score; 0 for never. See
@@ -192,6 +193,7 @@ fn run<'n>(
 /// The engine and the moves of the game it has seen.
 struct Table<'n> {
     engine: Ahead<'n>,
+    overhead: i64,
     initial_fen: String,
     moves: Vec<String>,
 }
@@ -213,7 +215,6 @@ impl<'n> Table<'n> {
             .map_err(|e| eprintln!("the engine refuses {line:?}: {e}"))
             .ok()?;
         let mut engine = Ahead::new(net, table_mb, game);
-        engine.set_move_overhead(overhead);
         engine.temper = Temper {
             stake,
             drive: true,
@@ -221,6 +222,7 @@ impl<'n> Table<'n> {
         };
         Some(Table {
             engine,
+            overhead,
             initial_fen: turn.initial_fen.clone(),
             moves: turn.moves.clone(),
         })
@@ -255,6 +257,8 @@ impl<'n> Table<'n> {
 
     /// Search for our move and play it.
     fn move_for(&mut self, turn: &Turn, stop: &AtomicBool) -> Option<String> {
+        let overhead = overhead(turn, self.overhead);
+        self.engine.set_move_overhead(overhead);
         let best = self.engine.go(limits(turn), stop).best_move;
         if best == Move::NONE {
             return None;
@@ -264,6 +268,20 @@ impl<'n> Table<'n> {
         self.moves.push(uci.clone());
         Some(uci)
     }
+}
+
+/// The time to keep for a move's way to the server: `most`, or less on a low clock.
+///
+/// Stockfish plans 50 moves ahead and keeps the overhead of 52. At 300 ms that is
+/// 15.6 s, and with less on the clock it would leave a millisecond to a move. So all
+/// of them together get at most four fifths of the time to come.
+fn overhead(turn: &Turn, most: i64) -> i64 {
+    let Some(own) = turn.own_clock() else {
+        return most;
+    };
+    let to_come = own.left.saturating_add(own.increment.saturating_mul(49));
+    let share = i64::try_from(to_come / 65).unwrap_or(i64::MAX);
+    most.min(share)
 }
 
 /// The clock as the search wants it.
@@ -288,6 +306,7 @@ mod tests {
     use engine_adapter::Clock;
     use lichess_shakmaty::{uci::UciMove, Position as _};
     use std::time::{Duration, Instant};
+    use stockfish_rs::sf::timeman::TimeManagement;
 
     fn net() -> Option<Net> {
         if std::env::var("STOCKFISH_NET_2").is_err() {
@@ -352,23 +371,63 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_millis(500));
     }
 
+    /// The reserve is full on a good clock or with an increment, and leaves a fifth of
+    /// a low clock to think.
+    #[test]
+    fn the_reserve_shrinks_on_a_low_clock() {
+        let reserve = |left, increment| {
+            let mut t = turn(&[], left);
+            t.clock = Some([Clock { left, increment }; 2]);
+            overhead(&t, 300)
+        };
+        assert_eq!([60_000, 19_500].map(|left| reserve(left, 0)), [300, 300]);
+        assert_eq!(
+            [13_000, 1_300, 0].map(|left| reserve(left, 0)),
+            [200, 20, 0]
+        );
+        assert_eq!(reserve(2_000, 2_000), 300);
+        assert_eq!(overhead(&turn(&[], 60_000), 10), 10);
+        for left in (1_000..60_000).step_by(100) {
+            assert!(52 * reserve(left, 0) <= left as i64 * 4 / 5, "{left}");
+        }
+    }
+
+    /// The engine plans to think on a low clock, where the full reserve left it a
+    /// millisecond.
+    #[test]
+    fn it_thinks_on_a_low_clock() {
+        let planned = |left, reserve| {
+            let mut plan = TimeManagement::default();
+            // The time adjustment of a game that began with a minute.
+            let mut adjust = 1.1;
+            let mut limits = limits(&turn(&[], left));
+            plan.init(&mut limits, 0, 60, (reserve, 0, false), &mut adjust);
+            plan.optimum
+        };
+        for left in [5_000, 10_000, 15_000] {
+            assert_eq!(planned(left, 300), 1);
+            let plan = planned(left, overhead(&turn(&[], left), 300));
+            assert!(plan > left as i64 / 250, "{plan} ms of {left}");
+            assert!(plan < left as i64 / 50, "{plan} ms of {left}");
+        }
+    }
+
     /// Mate in one is played, there is no move after mate, and a takeback or a
     /// game picked up in the middle starts over from the moves given.
     #[test]
     fn it_follows_the_moves_it_is_given() {
         let Some(net) = net() else { return };
         let mut game = Arc::new(Search::new(net, 16, true)).new_game();
-        // Not less: on a low clock the overhead leaves a millisecond to a move.
         let to_mate = list("e2e4 e7e5 d1h5 b8c6 f1c4 g8f6");
         let mate = |m: lichess_shakmaty::Move| m.to_string();
-        let played = game.play(&turn(&to_mate, 60_000)).map(mate);
+        let played = game.play(&turn(&to_mate, 5_000)).map(mate);
         assert_eq!(played.as_deref(), Some("Qh5xf7"));
         let mated = [to_mate.clone(), list("h5f7")].concat();
-        assert_eq!(game.play(&turn(&mated, 60_000)), None);
+        assert_eq!(game.play(&turn(&mated, 5_000)), None);
         // Two moves back: Black to move is not mated and defends f7.
-        let back = game.play(&turn(&to_mate[..5], 60_000)).expect("a move");
+        let back = game.play(&turn(&to_mate[..5], 5_000)).expect("a move");
         assert!(turn(&to_mate[..5], 1).pos.legal_moves().contains(&back));
-        let again = game.play(&turn(&to_mate, 60_000)).map(mate);
+        let again = game.play(&turn(&to_mate, 5_000)).map(mate);
         assert_eq!(again.as_deref(), Some("Qh5xf7"));
     }
 
@@ -388,11 +447,11 @@ mod tests {
 
     #[test]
     fn the_clock_becomes_limits() {
-        let mut t = turn(&[], 60_000);
-        let clocks = [(60_000, 2_000), (0, 2_000)];
+        let mut t = turn(&[], 5_000);
+        let clocks = [(5_000, 2_000), (0, 2_000)];
         t.clock = Some(clocks.map(|(left, increment)| Clock { left, increment }));
         let l = limits(&t);
-        assert_eq!((l.time, l.inc, l.move_time), ([60_000, 1], [2_000; 2], 0));
+        assert_eq!((l.time, l.inc, l.move_time), ([5_000, 1], [2_000; 2], 0));
         for clock in [
             None,
             Some(
@@ -413,7 +472,7 @@ mod tests {
     fn the_stake_reaches_the_engine() {
         let Some(net) = net() else { return };
         for stake in [0, 60] {
-            let t = turn(&[], 60_000);
+            let t = turn(&[], 5_000);
             let table = Table::set_up(&net, 1, 0, stake, &t).expect("a legal line");
             assert_eq!(table.engine.temper.stake, stake);
         }
