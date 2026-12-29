@@ -20,17 +20,36 @@ pub mod game;
 pub mod seek;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub use engine_adapter::Engine;
 use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 
 pub use api::BotError;
-use api::{BotClient, Challenge, GameEventInfo, NdjsonLines};
+use api::{BotClient, Challenge, Declined, GameEventInfo, NdjsonLines};
 use seek::Seek;
 
-/// Reconnect backoff for the account event stream, seconds.
-const BACKOFF_SECS: [u64; 4] = [2, 4, 8, 16];
+/// Pauses before the account event stream is opened again, in seconds: the first one, twice
+/// as long after every stream that did not last, up to the last one. lichess asks for a
+/// minute at least after "too many requests".
+const PAUSES: (u64, u64, u64) = (2, 60, 15 * 60);
+
+/// How long to wait before opening the event stream again, after `short` streams in a row
+/// that did not last a minute. Another program with the same account, such as the old bot
+/// while a new version starts, closes our stream and we close theirs; so a stream that
+/// ends at once counts as a failure, too.
+fn pause(short: u32, error: Option<&BotError>) -> Duration {
+    let (first, refused, most) = PAUSES;
+    let longer = |secs: u64| {
+        secs.saturating_mul(1 << short.saturating_sub(1).min(20))
+            .min(most)
+    };
+    match error {
+        Some(BotError::TooMany(least)) => Duration::from_secs(longer(refused)).max(*least),
+        _ => Duration::from_secs(longer(first)),
+    }
+}
 
 /// Run the bot forever with `engine`: authenticate with `LICHESS_BOT_TOKEN`,
 /// hold the account event stream open, play every accepted game. Returns
@@ -54,7 +73,19 @@ pub async fn run_with(
     seek: Option<Seek>,
 ) -> Result<(), BotError> {
     let bot = Arc::new(bot);
-    let account = bot.account().await?;
+    let mut refused = 0;
+    let account = loop {
+        match bot.account().await {
+            // Ending here would only mean to be started again, and to ask again.
+            Err(e @ BotError::TooMany(_)) => {
+                refused += 1;
+                let pause = pause(refused, Some(&e));
+                eprintln!("{e}; waiting {}s", pause.as_secs());
+                tokio::time::sleep(pause).await;
+            }
+            account => break account?,
+        }
+    };
     println!(
         "authenticated as {} (id={}), engine={}",
         account.username,
@@ -64,26 +95,27 @@ pub async fn run_with(
 
     // Hold the account event stream open; reconnect with bounded backoff
     // (iron rule 6: never hammer the endpoint).
-    let mut backoff = 0usize;
+    let mut short = 0;
     let seats = Arc::new(Semaphore::new(max_games()));
     if let Some(seek) = seek {
         let (bot, free) = (Arc::clone(&bot), Arc::clone(&seats));
         tokio::spawn(seek::seek_games(bot, free, max_games(), seek));
     }
     loop {
-        match event_loop(&bot, &engine, &account.id, &seats).await {
-            Ok(()) => {
-                println!("event stream closed cleanly; reconnecting");
-                backoff = 0;
-            }
-            Err(e) => {
-                eprintln!("event stream error: {e}");
-                backoff = (backoff + 1).min(BACKOFF_SECS.len() - 1);
-            }
+        let begun = Instant::now();
+        let result = event_loop(&bot, &engine, &account.id, &seats).await;
+        match &result {
+            Ok(()) => println!("event stream closed cleanly"),
+            Err(e) => eprintln!("event stream error: {e}"),
         }
-        let secs = BACKOFF_SECS[backoff];
-        println!("reconnecting in {secs}s");
-        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        short = if begun.elapsed() < Duration::from_secs(60) {
+            short + 1
+        } else {
+            0
+        };
+        let pause = pause(short, result.as_ref().err());
+        println!("reconnecting in {}s", pause.as_secs());
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -154,6 +186,11 @@ async fn event_loop(
                     // queued work — see README § Measurement.
                     println!("gameFinish: {line}");
                 }
+                Some("challengeDeclined") => {
+                    let c = v.get("challenge").cloned().unwrap_or_default();
+                    let c: Declined = serde_json::from_value(c).unwrap_or_default();
+                    println!("declined by {}: {}", c.dest_user.id, c.decline_reason);
+                }
                 Some(other) => {
                     println!("ignoring event type={other}");
                 }
@@ -202,5 +239,24 @@ async fn on_challenge(bot: &BotClient, c: &Challenge, free: bool) {
         if let Err(e) = bot.decline_challenge(&c.id, "variant").await {
             eprintln!("decline {} failed: {e}", c.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pauses_grow_while_streams_do_not_last() {
+        let after = |short, error: Option<BotError>| pause(short, error.as_ref()).as_secs();
+        assert_eq!([0, 1, 2, 3, 6].map(|n| after(n, None)), [2, 2, 4, 8, 64]);
+        let lost = || Some(BotError::Http("lost".into()));
+        assert_eq!((after(2, lost()), after(40, lost())), (4, 900));
+        let refused = |least| Some(BotError::TooMany(Duration::from_secs(least)));
+        assert_eq!(
+            [0, 1, 2, 9].map(|n| after(n, refused(0))),
+            [60, 60, 120, 900]
+        );
+        assert_eq!((after(1, refused(5)), after(1, refused(4000))), (60, 4000));
     }
 }

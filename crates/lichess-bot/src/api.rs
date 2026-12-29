@@ -41,6 +41,14 @@ pub struct Challenge {
     pub challenger: Option<ChallengeUser>,
 }
 
+/// What a `challengeDeclined` event says about a challenge of ours, as far as it is logged.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Declined {
+    pub dest_user: ChallengeUser,
+    pub decline_reason: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Variant {
     /// `"standard"`, `"chess960"`, `"atomic"`, ... — the accept gate keys on
@@ -48,7 +56,7 @@ pub struct Variant {
     pub key: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ChallengeUser {
     pub id: String,
     #[serde(default)]
@@ -344,13 +352,7 @@ impl BotClient {
     /// The caller owns line splitting + reconnect.
     pub async fn open_event_stream(&self) -> Result<reqwest::Response, BotError> {
         let resp = self.get("/api/stream/event").send().await?;
-        if !resp.status().is_success() {
-            return Err(BotError::Api(format!(
-                "GET /api/stream/event: {}",
-                resp.status()
-            )));
-        }
-        Ok(resp)
+        success("GET /api/stream/event", resp)
     }
 
     /// `GET /api/bot/game/stream/{id}` — open the per-game stream.
@@ -475,6 +477,14 @@ mod tests {
         assert_eq!(c.variant.key, "standard");
         assert!(c.rated);
         assert_eq!(c.challenger.expect("present").id, "somebot");
+    }
+
+    #[test]
+    fn a_declined_challenge_says_by_whom_and_why() {
+        let payload = r#"{"id":"H9fIRZUk","destUser":{"id":"bobby","name":"Bobby","title":"BOT"},"declineReason":"This time control is too fast for me","declineReasonKey":"toofast"}"#;
+        let c: Declined = serde_json::from_str(payload).expect("parses");
+        assert_eq!(c.dest_user.id, "bobby");
+        assert_eq!(c.decline_reason, "This time control is too fast for me");
     }
 
     #[test]
