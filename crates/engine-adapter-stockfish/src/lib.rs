@@ -6,7 +6,7 @@
 //!
 //! ## POV convention (from the real stockfish-rs API)
 //!
-//! `stockfish_rs::eval::network_eval::evaluate(net, pos)` returns the NNUE
+//! `stockfish_rs::nnue::evaluate::evaluate(net, pos)` returns the NNUE
 //! value in internal units, positive favouring the SIDE TO MOVE. After we
 //! play move `m`, the side to move is the opponent — so the mover-POV score
 //! of `m` is `-evaluate(net, pos.play(m))`.
@@ -24,8 +24,8 @@ use engine_adapter::shakmaty as lichess_shakmaty; // registry =0.30.0 (trait typ
 use engine_adapter::Engine;
 use sf::Position as _;
 use shakmaty as sf; // AdaWorldAPI fork 0.30.1 (stockfish-rs types)
-use stockfish_rs::eval::network_eval::evaluate;
-use stockfish_rs::net::loader::Network;
+use stockfish_rs::nnue::evaluate::evaluate;
+use stockfish_rs::nnue::net::Net;
 
 mod search;
 pub use search::Search;
@@ -33,11 +33,11 @@ pub use search::Search;
 /// Errors constructing an [`L1Static`].
 #[derive(Debug)]
 pub enum L1Error {
-    /// `STOCKFISH_NET` unset and no default net path exists.
+    /// `STOCKFISH_NET_2` unset and no default net path exists.
     NetNotFound(String),
     /// Reading the net file failed.
     Io(String),
-    /// `Network::from_bytes` rejected the container.
+    /// `Net::from_bytes` rejected the container.
     Load(String),
 }
 
@@ -53,13 +53,13 @@ impl std::fmt::Display for L1Error {
 
 impl std::error::Error for L1Error {}
 
-/// The net at `$STOCKFISH_NET` (the same env contract stockfish-rs's own
+/// The net at `$STOCKFISH_NET_2` (the same env contract stockfish-rs's own
 /// net-gated tests use).
-fn load_net() -> Result<Network, L1Error> {
-    let path = std::env::var("STOCKFISH_NET")
-        .map_err(|_| L1Error::NetNotFound("STOCKFISH_NET is not set".to_string()))?;
+fn load_net() -> Result<Net, L1Error> {
+    let path = std::env::var("STOCKFISH_NET_2")
+        .map_err(|_| L1Error::NetNotFound("STOCKFISH_NET_2 is not set".to_string()))?;
     let bytes = std::fs::read(&path).map_err(|e| L1Error::Io(format!("{path}: {e}")))?;
-    Network::from_bytes(&bytes).map_err(|e| L1Error::Load(format!("{e:?}")))
+    Net::from_bytes(&bytes).map_err(|e| L1Error::Load(format!("{e:?}")))
 }
 
 /// The registry's move for `uci`, validated against the caller's position, so a
@@ -71,21 +71,21 @@ fn uci_move(uci: &str, pos: &lichess_shakmaty::Chess) -> Option<lichess_shakmaty
 
 /// Static-eval argmax engine over the loaded NNUE network.
 pub struct L1Static {
-    net: Network,
+    net: Net,
 }
 
 impl L1Static {
-    /// Load the net from `$STOCKFISH_NET` (the same env contract
+    /// Load the net from `$STOCKFISH_NET_2` (the same env contract
     /// stockfish-rs's own net-gated tests use).
     pub fn from_env() -> Result<Self, L1Error> {
         Ok(Self { net: load_net()? })
     }
 
     /// Parse a `.nnue` byte image (delegates to the proven
-    /// `stockfish_rs::net::loader::Network::from_bytes`, which asserts the
+    /// `stockfish_rs::nnue::net::Net::from_bytes`, which asserts the
     /// container walks to EOF byte-exact).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, L1Error> {
-        let net = Network::from_bytes(bytes).map_err(|e| L1Error::Load(format!("{e:?}")))?;
+        let net = Net::from_bytes(bytes).map_err(|e| L1Error::Load(format!("{e:?}")))?;
         Ok(Self { net })
     }
 }
@@ -130,11 +130,11 @@ mod tests {
     use super::*;
 
     fn net_path() -> Option<std::path::PathBuf> {
-        if let Ok(p) = std::env::var("STOCKFISH_NET") {
+        if let Ok(p) = std::env::var("STOCKFISH_NET_2") {
             let pb = std::path::PathBuf::from(p);
             return pb.exists().then_some(pb);
         }
-        let pb = std::path::PathBuf::from("/workspace/networks/nn-1b6a82263149.nnue");
+        let pb = std::path::PathBuf::from("/workspace/networks/nn-36f9fbc7c134.nnue");
         pb.exists().then_some(pb)
     }
 

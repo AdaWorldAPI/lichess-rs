@@ -99,7 +99,7 @@ cargo +1.95 test  --manifest-path crates/engine-adapter-stockfish/Cargo.toml
 ```
 
 Toolchain 1.95 for that arm (the ndarray manifest gate). The net-gated test
-reads `nn-1b6a82263149.nnue` via `$STOCKFISH_NET` (or
+reads `nn-36f9fbc7c134.nnue` via `$STOCKFISH_NET_2` (or
 `/workspace/networks/`) and skips when absent, same convention as
 stockfish-rs.
 
@@ -118,7 +118,7 @@ and re-validates the returned move against the caller's position.
 
 `deploy/Dockerfile` builds `lichess-bot-stockfish`, the bot loop driving the
 `Search` engine. It clones the four siblings next to this repo, fetches
-the public net `nn-1b6a82263149.nnue` from `NET_URL` and checks its sha256. The
+the public net `nn-36f9fbc7c134.nnue` from `ENGINE_NET_URL` and checks its sha256. The
 image is a worker: it serves no HTTP port.
 
 On the Railway service: Dockerfile path `deploy/Dockerfile`, and one secret,
