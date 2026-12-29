@@ -2,8 +2,7 @@
 //!
 //! `STOCKFISH_NET_2=... cargo run --release --example match -- [A] [B] [games] [seconds]`
 //! with `ahead` (the bot's engine), `search` (the same without thinking on the
-//! opponent's time), `wait` (`ahead` without answering at once), `cut` (`ahead` without letting the search of the
-//! move that is played go on), `bold:N` (`search` with a stake of N) or `static`. Openings come in pairs, each played from both
+//! opponent's time), `wait` (`ahead` without answering at once), `bold:N` (`search` with a stake of N) or `static`. Openings come in pairs, each played from both
 //! sides. An unfinished game after 160 moves is a draw.
 
 use std::sync::Arc;
@@ -50,11 +49,6 @@ fn engine(kind: &str) -> Arc<dyn Engine + Send + Sync> {
             let mut wait = search(true, 0);
             wait.at_once = false;
             Arc::new(wait)
-        }
-        "cut" => {
-            let mut cut = search(true, 0);
-            cut.go_on = false;
-            Arc::new(cut)
         }
         "search" => Arc::new(search(false, 0)),
         "static" => Arc::new(L1Static::from_bytes(&net()).expect("a valid net")),
