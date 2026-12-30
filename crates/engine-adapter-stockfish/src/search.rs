@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use engine_adapter::shakmaty as lichess_shakmaty;
-use engine_adapter::{Engine, Game, Turn};
+use engine_adapter::{Clock, Engine, Game, Turn};
 use stockfish_rs::ahead::Ahead;
 use stockfish_rs::bold::Temper;
 use stockfish_rs::nnue::net::Net;
@@ -25,6 +25,8 @@ use crate::{load_net, uci_move, L1Error};
 
 /// What one move takes on its way to lichess and back, in milliseconds.
 const MOVE_OVERHEAD: i64 = 300;
+/// What to keep on a clock without an increment until time gets short, in milliseconds.
+const KEEP_MS: u64 = 10_000;
 /// The time for a move without a clock, and the most for one with days left.
 const UNTIMED_MS: i64 = 5_000;
 /// Above this a clock is a correspondence clock.
@@ -299,7 +301,7 @@ impl<'n> Table<'n> {
 /// 15.6 s, and with less on the clock it would leave a millisecond to a move. So all
 /// of them together get at most four fifths of the time to come.
 fn overhead(turn: &Turn, most: i64) -> i64 {
-    let Some(own) = turn.own_clock() else {
+    let Some(own) = turn.own_clock().map(to_plan) else {
         return most;
     };
     let to_come = own.left.saturating_add(own.increment.saturating_mul(49));
@@ -307,12 +309,25 @@ fn overhead(turn: &Turn, most: i64) -> i64 {
     most.min(share)
 }
 
+/// The clock to plan with.
+///
+/// Stockfish always plans the next 50 moves. Without an increment, a clock that nears its end
+/// then runs out on the way the moves take. So [`KEEP_MS`] stay out of the plan, but of a
+/// clock below 20 s only half, so that there is always something to think with.
+fn to_plan(clock: Clock) -> Clock {
+    if clock.increment > 0 {
+        return clock;
+    }
+    let left = clock.left.saturating_sub(KEEP_MS).max(clock.left / 2);
+    Clock { left, ..clock }
+}
+
 /// The clock as the search wants it.
 fn limits(turn: &Turn) -> Limits {
     match (turn.clock, turn.own_clock()) {
         (Some(clocks), Some(own)) if own.left < HOURS_3_MS => Limits {
             // A clock at zero would mean "no limit".
-            time: clocks.map(|c| (c.left as i64).max(1)),
+            time: clocks.map(|c| (to_plan(c).left as i64).max(1)),
             inc: clocks.map(|c| c.increment as i64),
             ..Limits::default()
         },
@@ -326,7 +341,6 @@ fn limits(turn: &Turn) -> Limits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_adapter::Clock;
     use lichess_shakmaty::{uci::UciMove, Position as _};
     use std::time::{Duration, Instant};
     use stockfish_rs::sf::timeman::TimeManagement;
@@ -465,9 +479,9 @@ mod tests {
             t.clock = Some([Clock { left, increment }; 2]);
             overhead(&t, 300)
         };
-        assert_eq!([60_000, 19_500].map(|left| reserve(left, 0)), [300, 300]);
+        assert_eq!([60_000, 29_500].map(|left| reserve(left, 0)), [300, 300]);
         assert_eq!(
-            [13_000, 1_300, 0].map(|left| reserve(left, 0)),
+            [23_000, 2_600, 0].map(|left| reserve(left, 0)),
             [200, 20, 0]
         );
         assert_eq!(reserve(2_000, 2_000), 300);
@@ -492,8 +506,39 @@ mod tests {
         for left in [5_000, 10_000, 15_000] {
             assert_eq!(planned(left, 300), 1);
             let plan = planned(left, overhead(&turn(&[], left), 300));
-            assert!(plan > left as i64 / 250, "{plan} ms of {left}");
+            assert!(plan > left as i64 / 300, "{plan} ms of {left}");
             assert!(plan < left as i64 / 50, "{plan} ms of {left}");
+        }
+    }
+
+    /// Ten seconds stay out of the plan until time gets short. A clock with an
+    /// increment is planned with whole.
+    #[test]
+    fn it_keeps_ten_seconds_of_a_clock_without_an_increment() {
+        let plan = |left, increment| to_plan(Clock { left, increment }).left;
+        let kept = [300_000, 30_000, 15_000, 9_000, 0].map(|left| plan(left, 0));
+        assert_eq!(kept, [290_000, 20_000, 7_500, 4_500, 0]);
+        assert_eq!(plan(300_000, 2_000), 300_000);
+        assert_eq!(limits(&turn(&[], 300_000)).time, [290_000; 2]);
+    }
+
+    /// Five minutes without an increment last for a very long game, though every move
+    /// loses 80 ms on its way and every tenth takes much longer than planned.
+    #[test]
+    fn five_minutes_last_for_two_hundred_moves() {
+        let (mut left, mut adjust) = (300_000, -1.0);
+        for n in 1..=200 {
+            let t = turn(&[], left);
+            let mut plan = TimeManagement::default();
+            let reserve = (overhead(&t, 300), 0, false);
+            plan.init(&mut limits(&t), 0, 2 * n, reserve, &mut adjust);
+            let think = match n % 10 {
+                0 => plan.maximum.min(4 * plan.optimum),
+                _ => plan.optimum,
+            };
+            let used = think as u64 + 80;
+            assert!(used < left, "out of time at move {n}");
+            left -= used;
         }
     }
 
