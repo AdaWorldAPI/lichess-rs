@@ -20,7 +20,8 @@ pub mod game;
 pub mod seek;
 pub mod tournament;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use engine_adapter::Engine;
@@ -101,6 +102,7 @@ pub async fn run_with(
     // (iron rule 6: never hammer the endpoint).
     let mut short = 0;
     let seats = Arc::new(Semaphore::new(max_games()));
+    let playing = Playing::default();
     if let Some(seek) = seek {
         let (bot, free) = (Arc::clone(&bot), Arc::clone(&seats));
         tokio::spawn(seek::seek_games(bot, free, max_games(), seek));
@@ -111,7 +113,7 @@ pub async fn run_with(
     }
     loop {
         let begun = Instant::now();
-        let result = event_loop(&bot, &engine, &account.id, &seats).await;
+        let result = event_loop(&bot, &engine, &account.id, &seats, &playing).await;
         match &result {
             Ok(()) => println!("event stream closed cleanly"),
             Err(e) => eprintln!("event stream error: {e}"),
@@ -134,19 +136,46 @@ fn max_games() -> usize {
     set.and_then(|n| n.parse().ok()).unwrap_or(2)
 }
 
+/// The games that are being played.
+#[derive(Clone, Default)]
+struct Playing(Arc<Mutex<HashSet<String>>>);
+
+/// One of them, until it is dropped.
+struct Begun(Playing, String);
+
+impl Playing {
+    /// None when the game is being played already.
+    fn begin(&self, id: &str) -> Option<Begun> {
+        let new = self
+            .0
+            .lock()
+            .expect("no panic with the lock")
+            .insert(id.into());
+        new.then(|| Begun(self.clone(), id.into()))
+    }
+}
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        let mut games = self.0 .0.lock().expect("no panic with the lock");
+        games.remove(&self.1);
+    }
+}
+
 /// One pass over the account event stream, until it closes or errors.
 async fn event_loop(
     bot: &Arc<BotClient>,
     engine: &Arc<dyn Engine + Send + Sync>,
     our_id: &str,
     seats: &Arc<Semaphore>,
+    playing: &Playing,
 ) -> Result<(), BotError> {
     let resp = bot.open_event_stream().await?;
     println!("event stream open");
     let mut stream = resp.bytes_stream();
     let mut lines = NdjsonLines::new();
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = bot.heard(stream.next()).await? {
         let chunk = chunk.map_err(|e| BotError::Http(e.to_string()))?;
         for line in lines.push(&chunk) {
             let v: serde_json::Value = serde_json::from_str(&line)?;
@@ -173,6 +202,10 @@ async fn event_loop(
                         eprintln!("gameStart without a game id: {line}");
                         continue;
                     };
+                    // lichess names the running games again whenever the stream is opened.
+                    let Some(this) = playing.begin(&game_id) else {
+                        continue;
+                    };
                     println!("gameStart: {game_id}");
                     let bot = Arc::clone(bot);
                     let engine = Arc::clone(engine);
@@ -182,7 +215,7 @@ async fn event_loop(
                     // tournament keeps all of them.
                     let seat = Arc::clone(seats).try_acquire_owned();
                     tokio::spawn(async move {
-                        let _seat = seat;
+                        let (_seat, _this) = (seat, this);
                         if let Err(e) = game::play_game(bot, engine, our_id, game_id.clone()).await
                         {
                             eprintln!("[{game_id}] game task failed: {e}");

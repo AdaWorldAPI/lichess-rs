@@ -3,6 +3,7 @@
 //! move and submit it.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use engine_adapter::{Clock, Engine, Game, Turn};
 use futures_util::StreamExt;
@@ -77,133 +78,196 @@ struct Setup {
     timed: bool,
 }
 
-/// React to one `gameState`: if the game is running and it is our turn,
-/// compute and submit a move. Returns the engine's game while it goes on.
-async fn on_state(
-    bot: &BotClient,
-    mut game: Box<dyn Game>,
-    game_id: &str,
-    setup: &Setup,
-    state: &GameState,
-) -> Result<Option<Box<dyn Game>>, BotError> {
-    if !state.is_running() {
-        println!("[{game_id}] game over: status={}", state.status);
-        return Ok(None);
-    }
-    let (pos, moves) = position_after(&setup.initial_fen, &state.moves)?;
-    if pos.turn() != setup.color {
-        return Ok(Some(game)); // opponent to move; wait for the next line
-    }
-    let clock = |left, increment| Clock { left, increment };
-    let turn = Turn {
-        initial_fen: setup.initial_fen.clone(),
-        moves,
-        pos: pos.clone(),
-        clock: setup.timed.then_some([
-            clock(state.wtime, state.winc),
-            clock(state.btime, state.binc),
-        ]),
-    };
-    // A search takes seconds; the other games go on meanwhile.
-    let (game, best) = tokio::task::spawn_blocking(move || {
-        let best = game.play(&turn);
-        (game, best)
-    })
-    .await
-    .map_err(|e| BotError::Game(format!("the engine failed: {e}")))?;
-    match best {
-        Some(m) => {
-            let uci = m.to_uci(pos.castles().mode()).to_string();
-            println!(
-                "[{game_id}] plays {uci} (wtime={}ms btime={}ms)",
-                state.wtime, state.btime
-            );
-            bot.play_move(game_id, &uci).await?;
-        }
-        None => {
-            // Terminal locally but stream says running — let the server's
-            // next gameState resolve it rather than guessing.
-            println!("[{game_id}] no legal move locally; awaiting server state");
-        }
-    }
-    Ok(Some(game))
+/// A game, and what of it outlasts a stream.
+struct Played {
+    bot: Arc<BotClient>,
+    engine: Arc<dyn Engine + Send + Sync>,
+    our_id: String,
+    id: String,
+    /// The engine's game, away while it thinks.
+    game: Option<Box<dyn Game>>,
 }
 
-/// Drive one game to completion over its ndjson stream.
-///
-/// First line is `gameFull`; every subsequent line is `gameState` (or
-/// `chatLine`/`opponentGone`, which are ignored here).
-/// TODO(probe-first): verify against live API that `gameFull` is always the
-/// first line on (re)connect, including mid-game reconnects.
+/// Failures in a row, after which a game is given up: some eight minutes of trying.
+const MOST_FAILURES: u32 = 20;
+/// A stream that lasted this long was a good one.
+const LASTED: Duration = Duration::from_secs(10);
+
+/// How long to wait before a game's stream is opened again. Our clock may be running, so
+/// not long at first; but a minute at least after "too many requests", as lichess asks.
+fn again(failures: u32, error: Option<&BotError>) -> Duration {
+    match error {
+        Some(BotError::TooMany(least)) => Duration::from_secs(60).max(*least),
+        _ => Duration::from_secs((1 << failures.saturating_sub(1).min(5)).min(30)),
+    }
+}
+
+/// Drive one game to its end. When the connection breaks, or a move is refused, the stream
+/// is opened again: it begins with the whole game as it stands, so whatever was missed is
+/// in there, also that the game is over.
 pub async fn play_game(
     bot: Arc<BotClient>,
     engine: Arc<dyn Engine + Send + Sync>,
     our_id: String,
     game_id: String,
 ) -> Result<(), BotError> {
-    let resp = bot.open_game_stream(&game_id).await?;
-    let mut stream = resp.bytes_stream();
-    let mut lines = NdjsonLines::new();
+    let mut played = Played {
+        bot,
+        engine,
+        our_id,
+        id: game_id,
+        game: None,
+    };
+    let mut failures = 0;
+    loop {
+        let begun = Instant::now();
+        let error = match played.follow().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => None,
+            Err(e @ (BotError::Http(_) | BotError::Api(_) | BotError::TooMany(_))) => Some(e),
+            // It would be the same again.
+            Err(e) => return Err(e),
+        };
+        failures = if begun.elapsed() >= LASTED {
+            1
+        } else {
+            failures + 1
+        };
+        let pause = again(failures, error.as_ref());
+        let error = error.unwrap_or(BotError::Http("the game's stream closed".into()));
+        if failures >= MOST_FAILURES {
+            return Err(error);
+        }
+        println!("[{}] {error}; again in {}s", played.id, pause.as_secs());
+        tokio::time::sleep(pause).await;
+    }
+}
 
-    let mut game = engine.new_game();
-    let mut setup: Option<Setup> = None;
+impl Played {
+    /// Play for as long as the stream lasts. Whether the game is over.
+    ///
+    /// First line is `gameFull`; every subsequent line is `gameState` (or
+    /// `chatLine`/`opponentGone`, which are ignored here).
+    async fn follow(&mut self) -> Result<bool, BotError> {
+        let resp = self.bot.open_game_stream(&self.id).await?;
+        let mut stream = resp.bytes_stream();
+        let mut lines = NdjsonLines::new();
+        let mut setup: Option<Setup> = None;
+        let bot = Arc::clone(&self.bot);
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| BotError::Http(e.to_string()))?;
-        for line in lines.push(&chunk) {
-            let v: serde_json::Value = serde_json::from_str(&line)?;
-            match v.get("type").and_then(|t| t.as_str()) {
-                Some("gameFull") => {
-                    let full: GameFull = serde_json::from_value(v)?;
-                    let color = our_color(&full, &our_id)?;
-                    println!(
-                        "[{game_id}] gameFull: {} vs {}, we are {color:?}, initialFen={}",
-                        describe_player(&full.white),
-                        describe_player(&full.black),
-                        full.initial_fen
-                    );
-                    let s = setup.insert(Setup {
-                        initial_fen: full.initial_fen,
-                        color,
-                        timed: full.clock.is_some(),
-                    });
-                    match on_state(&bot, game, &game_id, s, &full.state).await? {
-                        Some(on) => game = on,
-                        None => return Ok(()),
+        while let Some(chunk) = bot.heard(stream.next()).await? {
+            let chunk = chunk.map_err(|e| BotError::Http(e.to_string()))?;
+            for line in lines.push(&chunk) {
+                let v: serde_json::Value = serde_json::from_str(&line)?;
+                let state: GameState = match v.get("type").and_then(|t| t.as_str()) {
+                    Some("gameFull") => {
+                        let full: GameFull = serde_json::from_value(v)?;
+                        let color = our_color(&full, &self.our_id)?;
+                        println!(
+                            "[{}] gameFull: {} vs {}, we are {color:?}, initialFen={}",
+                            self.id,
+                            describe_player(&full.white),
+                            describe_player(&full.black),
+                            full.initial_fen
+                        );
+                        setup = Some(Setup {
+                            initial_fen: full.initial_fen,
+                            color,
+                            timed: full.clock.is_some(),
+                        });
+                        full.state
                     }
-                }
-                Some("gameState") => {
-                    let Some(setup) = &setup else {
-                        return Err(BotError::Game(
-                            "gameState before gameFull on game stream".to_string(),
-                        ));
-                    };
-                    let state: GameState = serde_json::from_value(v)?;
-                    match on_state(&bot, game, &game_id, setup, &state).await? {
-                        Some(on) => game = on,
-                        None => return Ok(()),
+                    Some("gameState") => serde_json::from_value(v)?,
+                    Some(other) => {
+                        // chatLine / opponentGone / future kinds — observed, ignored.
+                        println!("[{}] ignoring stream line type={other}", self.id);
+                        continue;
                     }
-                }
-                Some(other) => {
-                    // chatLine / opponentGone / future kinds — observed, ignored.
-                    println!("[{game_id}] ignoring stream line type={other}");
-                }
-                None => {
-                    println!("[{game_id}] ignoring untyped stream line");
+                    None => {
+                        println!("[{}] ignoring untyped stream line", self.id);
+                        continue;
+                    }
+                };
+                let Some(setup) = &setup else {
+                    return Err(BotError::Game(
+                        "gameState before gameFull on game stream".to_string(),
+                    ));
+                };
+                if self.on_state(setup, &state).await? {
+                    return Ok(true);
                 }
             }
         }
+        Ok(false)
     }
-    // Stream closed without a terminal status: the caller's event loop will
-    // see gameFinish (or a re-gameStart) on the account stream.
-    println!("[{game_id}] game stream closed");
-    Ok(())
+
+    /// React to one `gameState`: if the game is running and it is our turn,
+    /// compute and submit a move. Whether the game is over.
+    async fn on_state(&mut self, setup: &Setup, state: &GameState) -> Result<bool, BotError> {
+        let game_id = &self.id;
+        if !state.is_running() {
+            println!("[{game_id}] game over: status={}", state.status);
+            return Ok(true);
+        }
+        let (pos, moves) = position_after(&setup.initial_fen, &state.moves)?;
+        if pos.turn() != setup.color {
+            return Ok(false); // opponent to move; wait for the next line
+        }
+        let clock = |left, increment| Clock { left, increment };
+        let turn = Turn {
+            initial_fen: setup.initial_fen.clone(),
+            moves,
+            pos: pos.clone(),
+            clock: setup.timed.then_some([
+                clock(state.wtime, state.winc),
+                clock(state.btime, state.binc),
+            ]),
+        };
+        let kept = self.game.take();
+        let mut game = kept.unwrap_or_else(|| Arc::clone(&self.engine).new_game());
+        // A search takes seconds; the other games go on meanwhile.
+        let (game, best) = tokio::task::spawn_blocking(move || {
+            let best = game.play(&turn);
+            (game, best)
+        })
+        .await
+        .map_err(|e| BotError::Game(format!("the engine failed: {e}")))?;
+        self.game = Some(game);
+        match best {
+            Some(m) => {
+                let uci = m.to_uci(pos.castles().mode()).to_string();
+                println!(
+                    "[{game_id}] plays {uci} (wtime={}ms btime={}ms)",
+                    state.wtime, state.btime
+                );
+                self.bot.play_move(game_id, &uci).await?;
+            }
+            None => {
+                // Terminal locally but stream says running — let the server's
+                // next gameState resolve it rather than guessing.
+                println!("[{game_id}] no legal move locally; awaiting server state");
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use shakmaty::Square;
+
+    #[test]
+    fn a_stream_is_opened_again_soon_but_not_against_a_refusal() {
+        let seconds = |n, e: Option<&BotError>| again(n, e).as_secs();
+        assert_eq!(
+            [1, 2, 3, 5, 6, 20].map(|n| seconds(n, None)),
+            [1, 2, 4, 16, 30, 30]
+        );
+        let refused = |least| BotError::TooMany(Duration::from_secs(least));
+        assert_eq!(seconds(1, Some(&refused(0))), 60);
+        assert_eq!(seconds(1, Some(&refused(90))), 90);
+    }
 
     #[test]
     fn position_after_replays_moves() {

@@ -2,6 +2,7 @@
 //! API's documentation.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,13 +15,24 @@ const BOTS: &str = r#"{"id":"us","username":"Us","title":"BOT","perfs":{"blitz":
 {"id":"even","username":"Even","title":"BOT","perfs":{"blitz":{"games":9,"rating":1510,"rd":45,"prog":0}}}
 "#;
 
-/// One stream the bot holds open: what is sent here arrives there as a line.
+/// One stream the bot holds open: what is sent here arrives there as a line. After [`BREAK`]
+/// or [`SILENCE`] the next one that is opened goes on with the lines.
 type Lines = Arc<Mutex<Option<UnboundedReceiver<String>>>>;
 
 fn stream() -> (UnboundedSender<String>, Lines) {
     let (tx, rx) = unbounded_channel();
     (tx, Arc::new(Mutex::new(Some(rx))))
 }
+
+const ALIVE: Duration = Duration::from_millis(200);
+
+/// Sent as a line: the connection breaks, or it stays open and nothing comes any more.
+#[allow(dead_code)]
+pub const BREAK: &str = "<break>";
+#[allow(dead_code)]
+pub const SILENCE: &str = "<silence>";
+/// As the tournament: every move is refused.
+pub const REFUSE: &str = "<refuse>";
 
 /// What the server says about the tournament `t1`.
 type Arena = Arc<Mutex<String>>;
@@ -42,21 +54,33 @@ async fn serve(
     }
     let head = String::from_utf8(head).unwrap();
     let request = head.split(" HTTP/").next().unwrap().to_string();
-    let lines = match request.as_str() {
-        "GET /api/stream/event" => events.lock().unwrap().take(),
-        "GET /api/bot/game/stream/g1" => game.lock().unwrap().take(),
-        _ => None,
+    let slot = match request.as_str() {
+        "GET /api/stream/event" => events,
+        "GET /api/bot/game/stream/g1" => game,
+        _ => Lines::default(),
     };
+    let lines = slot.lock().unwrap().take();
     if let Some(mut lines) = lines {
         let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
         socket.write_all(head.as_bytes()).await.unwrap();
-        while let Some(line) = lines.recv().await {
+        loop {
+            // As lichess does, an empty line now and then when there is nothing else.
+            let line = tokio::time::timeout(ALIVE, lines.recv()).await;
+            let line = match line {
+                Ok(Some(line)) => line,
+                Ok(None) => return,
+                Err(_) => String::new(),
+            };
             let chunk = format!("{:x}\r\n{line}\n\r\n", line.len() + 1);
-            if socket.write_all(chunk.as_bytes()).await.is_err() {
+            let ends = line == BREAK || line == SILENCE;
+            if ends || socket.write_all(chunk.as_bytes()).await.is_err() {
+                *slot.lock().unwrap() = Some(lines);
+                if line == SILENCE {
+                    std::future::pending::<()>().await;
+                }
                 return;
             }
         }
-        return;
     }
     if request.starts_with("POST") {
         let length = head.lines().find_map(|l| {
@@ -72,6 +96,7 @@ async fn serve(
     let arena = arena.lock().unwrap().clone();
     let (status, body) = match request.as_str() {
         "GET /api/bot/online?nb=100" => ("200 OK", BOTS),
+        r if r.contains("/move/") && arena == REFUSE => ("400 Bad Request", "{}"),
         "POST /api/challenge/tired" => ("429 Too Many Requests", "{}"),
         "GET /api/tournament/t1" => ("200 OK", arena.as_str()),
         _ => ("200 OK", r#"{"id":"us","username":"Us","ok":true}"#),

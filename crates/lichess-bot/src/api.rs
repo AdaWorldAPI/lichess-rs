@@ -13,6 +13,7 @@
 //! `TODO(probe-first)` — this is a harness skeleton, not a claimed-working
 //! bot.
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -20,6 +21,9 @@ use serde::Deserialize;
 /// Default Lichess API origin; configurable so tests can point the client at
 /// a mock server.
 pub const DEFAULT_BASE: &str = "https://lichess.org";
+
+/// How long to wait for a connection, and for the answer to a move.
+const ANSWER: Duration = Duration::from_secs(10);
 
 // ── ndjson event stream (`GET /api/stream/event`) ──────────────────────────
 
@@ -291,6 +295,9 @@ pub struct BotClient {
     client: reqwest::Client,
     token: String,
     base: String,
+    /// How long a stream may say nothing before it counts as broken. lichess sends an empty
+    /// line every few seconds when there is nothing else.
+    pub silence: Duration,
 }
 
 impl BotClient {
@@ -307,10 +314,12 @@ impl BotClient {
             client: reqwest::Client::builder()
                 // lichess may refuse requests that do not say what sends them.
                 .user_agent(concat!("lichess-bot/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(ANSWER)
                 .build()
-                .expect("a client with only a name set"),
+                .expect("a client with a name and a timeout"),
             token,
             base,
+            silence: Duration::from_secs(30),
         }
     }
 
@@ -380,23 +389,23 @@ impl BotClient {
     /// `GET /api/stream/event` — open the long-lived account event stream.
     /// The caller owns line splitting + reconnect.
     pub async fn open_event_stream(&self) -> Result<reqwest::Response, BotError> {
-        let resp = self.get("/api/stream/event").send().await?;
-        success("GET /api/stream/event", resp).await
+        self.open("/api/stream/event").await
     }
 
     /// `GET /api/bot/game/stream/{id}` — open the per-game stream.
     pub async fn open_game_stream(&self, game_id: &str) -> Result<reqwest::Response, BotError> {
-        let resp = self
-            .get(&format!("/api/bot/game/stream/{game_id}"))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(BotError::Api(format!(
-                "GET /api/bot/game/stream/{game_id}: {}",
-                resp.status()
-            )));
-        }
-        Ok(resp)
+        self.open(&format!("/api/bot/game/stream/{game_id}")).await
+    }
+
+    async fn open(&self, path: &str) -> Result<reqwest::Response, BotError> {
+        let resp = self.heard(self.get(path).send()).await??;
+        success(&format!("GET {path}"), resp).await
+    }
+
+    /// Wait for a stream, but no longer than [`Self::silence`].
+    pub(crate) async fn heard<T>(&self, stream: impl Future<Output = T>) -> Result<T, BotError> {
+        let heard = tokio::time::timeout(self.silence, stream).await;
+        heard.map_err(|_| BotError::Http(format!("silent for {:?}", self.silence)))
     }
 
     /// `POST /api/challenge/{id}/accept`.
@@ -440,22 +449,12 @@ impl BotClient {
 
     /// `POST /api/bot/game/{id}/move/{uci}` — submit our move.
     ///
-    /// Etiquette (iron rule 6): on HTTP 429 the caller must back off per the
-    /// `Retry-After` header before ANY further API call.
-    /// TODO(probe-first): wire the Retry-After pause once a live token
-    /// exists to exercise it; for now 429 surfaces as `BotError::Api`.
+    /// Without an answer in time it is unknown whether the move was played; the game's
+    /// stream tells when it is opened again.
     pub async fn play_move(&self, game_id: &str, uci: &str) -> Result<(), BotError> {
-        let resp = self
-            .post(&format!("/api/bot/game/{game_id}/move/{uci}"))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(BotError::Api(format!(
-                "POST /api/bot/game/{game_id}/move/{uci}: {}",
-                resp.status()
-            )));
-        }
-        Ok(())
+        let path = format!("/api/bot/game/{game_id}/move/{uci}");
+        let resp = self.post(&path).timeout(ANSWER).send().await?;
+        success(&format!("POST {path}"), resp).await.map(drop)
     }
 }
 
