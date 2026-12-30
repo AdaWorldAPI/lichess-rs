@@ -27,6 +27,7 @@ use shakmaty as sf; // AdaWorldAPI fork 0.30.1 (stockfish-rs types)
 use stockfish_rs::nnue::evaluate::evaluate;
 use stockfish_rs::nnue::net::Net;
 
+mod book;
 mod search;
 pub use search::Search;
 

@@ -144,6 +144,10 @@ These variables are optional:
 - `STOCKFISH_HASH_MB`: the transposition table of each game, 64 by default.
 - `STOCKFISH_STAKE`: an experiment, 0 (off) by default. What a move may cost, a pawn
   being 208, to be played for development, tempo and space. No gain was measured.
+- `STOCKFISH_BOOK=1`: play the opening from the book of `stockfish-rs`, which learns from the
+  bot's results against the same opponent. Off by default. It begins with the games in
+  `crates/engine-adapter-stockfish/games.tsv`; what it learns after that is gone when the
+  bot restarts.
 - `STOCKFISH_ENGINE=static`: play `L1Static` instead.
 
 The engine is compiled for the CPU of the machine that builds the image

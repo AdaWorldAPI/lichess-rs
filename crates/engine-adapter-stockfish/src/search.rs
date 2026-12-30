@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use engine_adapter::shakmaty as lichess_shakmaty;
-use engine_adapter::{Clock, Engine, Game, Turn};
+use engine_adapter::{Clock, Engine, Finished, Game, Turn};
 use stockfish_rs::ahead::Ahead;
 use stockfish_rs::bold::Temper;
 use stockfish_rs::nnue::net::Net;
@@ -21,6 +21,7 @@ use stockfish_rs::sf::play::STARTPOS;
 use stockfish_rs::sf::timeman::Limits;
 use stockfish_rs::sf::types::Move;
 
+use crate::book::Openings;
 use crate::{load_net, uci_move, L1Error};
 
 /// What one move takes on its way to lichess and back, in milliseconds.
@@ -51,13 +52,16 @@ pub struct Search {
     /// for development, tempo and space instead of its score; 0 for never. See
     /// [`stockfish_rs::bold`].
     pub stake: i32,
+    /// The opening book, if it plays from one.
+    book: Option<Arc<Openings>>,
 }
 
 impl Search {
     /// Load the net from `$STOCKFISH_NET_2`. Each game gets a table of
     /// `$STOCKFISH_HASH_MB` MiB, 64 if unset; `$STOCKFISH_PONDER=0` turns
     /// thinking on the opponent's time off, and `$STOCKFISH_STAKE` sets
-    /// [`stake`](Self::stake), 0 if unset.
+    /// [`stake`](Self::stake), 0 if unset. `$STOCKFISH_BOOK=1` lets it play from the opening
+    /// book.
     pub fn from_env() -> Result<Self, L1Error> {
         let table_mb = std::env::var("STOCKFISH_HASH_MB").ok();
         let mut search = Self::new(
@@ -67,6 +71,9 @@ impl Search {
         );
         let stake = std::env::var("STOCKFISH_STAKE").ok();
         search.stake = stake.and_then(|s| s.parse().ok()).unwrap_or(0);
+        if std::env::var("STOCKFISH_BOOK").as_deref() == Ok("1") {
+            search = search.with_book();
+        }
         Ok(search)
     }
 
@@ -78,8 +85,16 @@ impl Search {
             at_once: true,
             move_overhead: MOVE_OVERHEAD,
             stake: 0,
+            book: None,
         }
     }
+
+    /// Play from the opening book for as long as it goes, and learn from the games.
+    pub fn with_book(mut self) -> Self {
+        self.book = Some(Arc::new(Openings::new()));
+        self
+    }
+
     fn game(&self, ahead: bool) -> SearchGame {
         let net = Arc::clone(&self.net);
         let how = How {
@@ -88,7 +103,7 @@ impl Search {
             stake: self.stake,
             at_once: self.at_once,
         };
-        SearchGame::begin(net, ahead, how)
+        SearchGame::begin(net, ahead, how, self.book.clone())
     }
 }
 
@@ -101,6 +116,7 @@ impl Engine for Search {
             initial_fen,
             moves: Vec::new(),
             pos: pos.clone(),
+            opponent: String::new(),
             clock: None,
         })
     }
@@ -111,6 +127,12 @@ impl Engine for Search {
 
     fn new_game(self: Arc<Self>) -> Box<dyn Game> {
         Box::new(self.game(self.ahead))
+    }
+
+    fn finished(&self, game: Finished) {
+        if let Some(book) = &self.book {
+            book.learn(game);
+        }
     }
 }
 
@@ -136,7 +158,7 @@ struct SearchGame {
 }
 
 impl SearchGame {
-    fn begin(net: Arc<Net>, ahead: bool, how: How) -> Self {
+    fn begin(net: Arc<Net>, ahead: bool, how: How, book: Option<Arc<Openings>>) -> Self {
         let (turns, inbox) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
@@ -145,7 +167,7 @@ impl SearchGame {
             .stack_size(STACK)
             .spawn(move || {
                 let set_up = |turn: &Turn| Table::set_up(&net, how, turn);
-                run(set_up, ahead, &inbox, &flag);
+                run(set_up, ahead, book.as_deref(), &inbox, &flag);
             })
             .expect("a thread for the game");
         SearchGame {
@@ -179,6 +201,7 @@ impl Drop for SearchGame {
 fn run<'n>(
     set_up: impl Fn(&Turn) -> Option<Table<'n>>,
     ahead: bool,
+    book: Option<&Openings>,
     turns: &Receiver<Request>,
     stop: &AtomicBool,
 ) {
@@ -203,7 +226,8 @@ fn run<'n>(
         };
         let begun = current.or_else(|| set_up(&turn));
         let best = begun.and_then(|mut t| {
-            let best = t.move_for(&turn, stop);
+            let known = book.and_then(|book| t.play_book(book, &turn));
+            let best = known.or_else(|| t.move_for(&turn, stop));
             table = Some(t);
             best
         });
@@ -268,6 +292,15 @@ impl<'n> Table<'n> {
     fn write(&self, m: Move) -> String {
         let m = self.engine.game().board_move(m);
         m.to_uci(shakmaty::CastlingMode::Standard).to_string()
+    }
+
+    /// Play the move of the book, if there is one.
+    fn play_book(&mut self, book: &Openings, turn: &Turn) -> Option<String> {
+        let uci = book.choose(turn)?;
+        let m = self.find(&uci)?;
+        self.engine.advance(m);
+        self.moves.push(uci.clone());
+        Some(uci)
     }
 
     /// Play the answer that is there already, or search for one.
@@ -364,6 +397,7 @@ mod tests {
             initial_fen: "startpos".into(),
             moves: moves.to_vec(),
             pos,
+            opponent: "somebody".into(),
             clock: Some([clock; 2]),
         }
     }
@@ -468,6 +502,24 @@ mod tests {
             let took = rx.recv().unwrap();
             assert_eq!(took < Duration::from_millis(10), at_once, "{took:?}");
         }
+    }
+
+    /// With the book it answers at once while it lasts, and searches after it; a move that is
+    /// not in the book leaves the next one to the search as well.
+    #[test]
+    fn it_plays_from_the_book_and_then_searches() {
+        let Some(net) = net() else { return };
+        let mut game = Arc::new(Search::new(net, 16, false).with_book()).new_game();
+        let mut played = |moves: &str| {
+            let t = turn(&list(moves), 60_000);
+            let begun = Instant::now();
+            assert!(game.play(&t).is_some());
+            begun.elapsed()
+        };
+        let searched = Duration::from_millis(200);
+        assert!(played("e2e4 e7e5") < searched);
+        assert!(played("e2e4 e7e5 g1f3 b8c6") < searched);
+        assert!(played("e2e4 e7e5 g1f3 b8c6 h2h4 a7a5") > searched);
     }
 
     /// The reserve is full on a good clock or with an increment, and leaves a fifth of
