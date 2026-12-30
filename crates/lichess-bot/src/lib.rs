@@ -289,6 +289,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_game_is_played_once_at_a_time() {
+        let playing = Playing::default();
+        let first = playing.begin("g1");
+        assert!(first.is_some() && playing.begin("g1").is_none());
+        assert!(playing.begin("g2").is_some());
+        drop(first);
+        assert!(playing.begin("g1").is_some());
+    }
+
+    #[test]
     fn the_pauses_grow_while_streams_do_not_last() {
         let after = |short, error: Option<BotError>| pause(short, error.as_ref()).as_secs();
         assert_eq!([0, 1, 2, 3, 6].map(|n| after(n, None)), [2, 2, 4, 8, 64]);
