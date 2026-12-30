@@ -119,6 +119,8 @@ pub struct GamePlayer {
     pub name: Option<String>,
     #[serde(rename = "aiLevel", default)]
     pub ai_level: Option<u32>,
+    #[serde(default)]
+    pub rating: Option<i32>,
 }
 
 /// A `gameState` line (also embedded as `gameFull.state`).
@@ -141,6 +143,9 @@ pub struct GameState {
     /// `"started"`, `"mate"`, `"resign"`, `"draw"`, `"aborted"`, ...
     #[serde(default)]
     pub status: String,
+    /// `"white"` or `"black"`, once somebody has won.
+    #[serde(default)]
+    pub winner: Option<String>,
 }
 
 impl GameState {

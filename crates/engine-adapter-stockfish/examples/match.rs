@@ -1,11 +1,14 @@
 //! A match on the clock between two engines of this crate, for measuring.
 //!
-//! `STOCKFISH_NET_2=... cargo run --release --example match -- [A] [B] [games] [seconds]`
+//! `STOCKFISH_NET_2=... cargo run --release --example match -- [A] [B] [games] [seconds] [at once]`
 //! with `ahead` (the bot's engine), `search` (the same without thinking on the
-//! opponent's time), `wait` (`ahead` without answering at once), `bold:N` (`search` with a stake of N) or `static`. Openings come in pairs, each played from both
-//! sides. An unfinished game after 160 moves is a draw.
+//! opponent's time), `wait` (`ahead` without answering at once), `bold:N` (`search` with a stake of N) `book` (`search` with the
+//! opening book) or `static`. The openings are the positions after two moves of each side
+//! that strong players had most often, each played from both sides. An unfinished game after
+//! 160 moves is a draw. As many games run at once as the last argument says.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine_adapter::shakmaty::{uci::UciMove, CastlingMode, Chess, Color, Outcome, Position};
@@ -13,20 +16,24 @@ use engine_adapter::{Clock, Engine, Turn};
 use engine_adapter_stockfish::{L1Static, Search};
 use stockfish_rs::nnue::net::Net;
 
-const OPENINGS: [&str; 12] = [
-    "e2e4 e7e5 g1f3 b8c6",
-    "e2e4 c7c5 g1f3 d7d6",
-    "e2e4 e7e6 d2d4 d7d5",
-    "e2e4 c7c6 d2d4 d7d5",
-    "d2d4 d7d5 c2c4 e7e6",
-    "d2d4 g8f6 c2c4 g7g6",
-    "d2d4 g8f6 c2c4 e7e6",
-    "c2c4 e7e5 b1c3 g8f6",
-    "g1f3 d7d5 g2g3 g8f6",
-    "e2e4 d7d6 d2d4 g8f6",
-    "d2d4 d7d5 c2c4 c7c6",
-    "e2e4 e7e5 f1c4 g8f6",
-];
+/// The positions after two moves of each side, the most played first, as the moves to them.
+fn openings() -> Vec<String> {
+    let book = include_str!("../../../../stockfish-rs/crates/opening-book/book.tsv");
+    let book = opening_book::Book::read(book).expect("the book can be read");
+    let mut lines = vec![(0, String::new(), 0)];
+    for _ in 0..4 {
+        let follow = |(at, line, _): &(usize, String, u32)| {
+            let line = line.clone();
+            let moves = book.nodes()[*at].moves.iter();
+            moves.map(move |e| (e.to, format!("{line} {}", e.uci), e.games))
+        };
+        lines = lines.iter().flat_map(follow).collect();
+    }
+    lines.sort_by_key(|l| std::cmp::Reverse(l.2));
+    let mut seen = std::collections::HashSet::new();
+    lines.retain(|l| seen.insert(l.0));
+    lines.into_iter().map(|l| l.1.trim().to_string()).collect()
+}
 
 fn engine(kind: &str) -> Arc<dyn Engine + Send + Sync> {
     let net = || {
@@ -51,6 +58,7 @@ fn engine(kind: &str) -> Arc<dyn Engine + Send + Sync> {
             Arc::new(wait)
         }
         "search" => Arc::new(search(false, 0)),
+        "book" => Arc::new(search(false, 0).with_book()),
         "static" => Arc::new(L1Static::from_bytes(&net()).expect("a valid net")),
         _ => panic!("no engine {kind:?}"),
     }
@@ -90,6 +98,7 @@ fn play(engines: [&Arc<dyn Engine + Send + Sync>; 2], opening: &str, time: Durat
             initial_fen: "startpos".into(),
             moves: moves.clone(),
             pos: pos.clone(),
+            opponent: String::new(),
             clock: Some(left.map(|l| Clock {
                 left: l.as_millis() as u64,
                 increment: increment.as_millis() as u64,
@@ -114,22 +123,34 @@ fn main() {
     let (games, seconds): (usize, u64) =
         (arg(2, "24").parse().unwrap(), arg(3, "10").parse().unwrap());
     let (first, second) = (engine(&a), engine(&b));
-    let (mut won, mut drawn, mut lost) = (0u32, 0u32, 0u32);
-    for g in 0..games {
-        let opening = OPENINGS[g / 2 % OPENINGS.len()];
-        let time = Duration::from_secs(seconds);
-        let points = if g % 2 == 0 {
-            play([&first, &second], opening, time)
-        } else {
-            1.0 - play([&second, &first], opening, time)
-        };
-        match points {
-            1.0 => won += 1,
-            0.0 => lost += 1,
-            _ => drawn += 1,
+    let at_once: usize = arg(4, "1").parse().unwrap();
+    let openings = openings();
+    println!("{} openings", openings.len());
+    let (next, sum) = (AtomicUsize::new(0), Mutex::new([0u32; 3]));
+    std::thread::scope(|threads| {
+        for _ in 0..at_once {
+            threads.spawn(|| loop {
+                let g = next.fetch_add(1, Relaxed);
+                if g >= games {
+                    break;
+                }
+                let opening = &openings[g / 2 % openings.len()];
+                let time = Duration::from_secs(seconds);
+                let points = if g % 2 == 0 {
+                    play([&first, &second], opening, time)
+                } else {
+                    1.0 - play([&second, &first], opening, time)
+                };
+                let mut sum = sum.lock().unwrap();
+                sum[2 - (2.0 * points) as usize] += 1;
+                println!(
+                    "{a} against {b}: +{} ={} -{} ({g}: {points})",
+                    sum[0], sum[1], sum[2]
+                );
+            });
         }
-        println!("{a} against {b}: +{won} ={drawn} -{lost}");
-    }
+    });
+    let [won, drawn, lost] = sum.into_inner().unwrap();
     let n = f64::from(won + drawn + lost);
     let mean = (f64::from(won) + f64::from(drawn) / 2.0) / n;
     let square = (f64::from(won) + f64::from(drawn) / 4.0) / n;

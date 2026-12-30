@@ -32,9 +32,28 @@ pub struct Turn {
     pub moves: Vec<String>,
     /// The position after them.
     pub pos: Chess,
+    /// The other player's name.
+    pub opponent: String,
     /// The time left and the increment, in milliseconds, White's first. `None`
     /// for a game without a clock.
     pub clock: Option<[Clock; 2]>,
+}
+
+/// A game that came to its end over the board, for an engine that learns from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finished {
+    /// The other player's name.
+    pub opponent: String,
+    /// The side the engine played.
+    pub us: Color,
+    /// `startpos` or the FEN the game began with.
+    pub initial_fen: String,
+    /// All moves in UCI, as in [`Turn::moves`].
+    pub moves: Vec<String>,
+    /// White's result, in thousandths of a point.
+    pub result: i32,
+    /// What the ratings led to expect of White, in thousandths of a point.
+    pub expected: i32,
 }
 
 /// One side's clock, in milliseconds.
@@ -93,6 +112,9 @@ pub trait Engine {
     {
         Box::new(Plain(self))
     }
+
+    /// Learn from a game that is over. An engine that does not has nothing to do.
+    fn finished(&self, _game: Finished) {}
 }
 
 /// Toy default engine: grab the most valuable capture/promotion available,

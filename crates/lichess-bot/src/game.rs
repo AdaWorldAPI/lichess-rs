@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine_adapter::{Clock, Engine, Game, Turn};
+use engine_adapter::{Clock, Engine, Finished, Game, Turn};
 use futures_util::StreamExt;
 use shakmaty::{fen::Fen, uci::UciMove, CastlingMode, Chess, Color, Position};
 
@@ -71,11 +71,31 @@ fn our_color(full: &GameFull, our_id: &str) -> Result<Color, BotError> {
     }
 }
 
+/// White's result and what to expect of it with these ratings, in thousandths of a point,
+/// if the game was decided over the board. One on time or broken off says nothing about the
+/// moves.
+fn learned(state: &GameState, ratings: [Option<i32>; 2]) -> Option<(i32, i32)> {
+    let result = match (state.status.as_str(), state.winner.as_deref()) {
+        ("mate" | "resign", Some("white")) => 1000,
+        ("mate" | "resign", Some("black")) => 0,
+        ("draw" | "stalemate", _) => 500,
+        _ => return None,
+    };
+    let expected = match ratings {
+        [Some(white), Some(black)] => 1000.0 / (1.0 + 10f64.powf(f64::from(black - white) / 400.0)),
+        _ => 500.0,
+    };
+    Some((result, expected.round() as i32))
+}
+
 /// What stays the same for a whole game.
 struct Setup {
     initial_fen: String,
     color: Color,
     timed: bool,
+    opponent: String,
+    /// White's first.
+    ratings: [Option<i32>; 2],
 }
 
 /// A game, and what of it outlasts a stream.
@@ -170,7 +190,13 @@ impl Played {
                             describe_player(&full.black),
                             full.initial_fen
                         );
+                        let other = match color {
+                            Color::White => &full.black,
+                            Color::Black => &full.white,
+                        };
                         setup = Some(Setup {
+                            opponent: describe_player(other),
+                            ratings: [full.white.rating, full.black.rating],
                             initial_fen: full.initial_fen,
                             color,
                             timed: full.clock.is_some(),
@@ -207,6 +233,17 @@ impl Played {
         let game_id = &self.id;
         if !state.is_running() {
             println!("[{game_id}] game over: status={}", state.status);
+            if let Some((result, expected)) = learned(state, setup.ratings) {
+                let (_, moves) = position_after(&setup.initial_fen, &state.moves)?;
+                self.engine.finished(Finished {
+                    opponent: setup.opponent.clone(),
+                    us: setup.color,
+                    initial_fen: setup.initial_fen.clone(),
+                    moves,
+                    result,
+                    expected,
+                });
+            }
             return Ok(true);
         }
         let (pos, moves) = position_after(&setup.initial_fen, &state.moves)?;
@@ -218,6 +255,7 @@ impl Played {
             initial_fen: setup.initial_fen.clone(),
             moves,
             pos: pos.clone(),
+            opponent: setup.opponent.clone(),
             clock: setup.timed.then_some([
                 clock(state.wtime, state.winc),
                 clock(state.btime, state.binc),
@@ -267,6 +305,28 @@ mod tests {
         let refused = |least| BotError::TooMany(Duration::from_secs(least));
         assert_eq!(seconds(1, Some(&refused(0))), 60);
         assert_eq!(seconds(1, Some(&refused(90))), 90);
+    }
+
+    /// Only what was decided over the board counts, and against a stronger player a draw is
+    /// more than expected.
+    #[test]
+    fn a_game_teaches_when_its_moves_decided_it() {
+        let state = |status: &str, winner: Option<&str>| GameState {
+            status: status.into(),
+            winner: winner.map(String::from),
+            ..serde_json::from_str("{}").unwrap()
+        };
+        let even = [Some(2800); 2];
+        let of = |status, winner| learned(&state(status, winner), even).map(|l| l.0);
+        assert_eq!(of("mate", Some("white")), Some(1000));
+        assert_eq!(of("resign", Some("black")), Some(0));
+        assert_eq!([of("draw", None), of("stalemate", None)], [Some(500); 2]);
+        for status in ["outoftime", "aborted", "timeout", "started"] {
+            assert_eq!(of(status, Some("white")), None, "{status}");
+        }
+        let draw = state("draw", None);
+        assert_eq!(learned(&draw, [Some(2400), Some(2800)]), Some((500, 91)));
+        assert_eq!(learned(&draw, [None, Some(2800)]), Some((500, 500)));
     }
 
     #[test]

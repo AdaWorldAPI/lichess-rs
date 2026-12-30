@@ -1,18 +1,18 @@
 //! A game goes on when its connection breaks, goes silent, or a move is refused.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine_adapter::{Engine, Game, Turn};
+use engine_adapter::{Engine, Finished, Game, Turn};
 use lichess_bot::api::BotClient;
 use shakmaty::{Chess, Move, Position};
 
 mod server;
 
-/// Plays the first legal move and counts the games it was asked for.
+/// Plays the first legal move, counts the games it was asked for and keeps the finished ones.
 #[derive(Default)]
-struct First(AtomicUsize);
+struct First(AtomicUsize, Mutex<Vec<Finished>>);
 
 impl Engine for First {
     fn best_move(&self, pos: &Chess) -> Option<Move> {
@@ -24,6 +24,9 @@ impl Engine for First {
     fn new_game(self: Arc<Self>) -> Box<dyn Game> {
         self.0.fetch_add(1, Relaxed);
         Box::new(FirstGame)
+    }
+    fn finished(&self, game: Finished) {
+        self.1.lock().unwrap().push(game);
     }
 }
 
@@ -38,7 +41,7 @@ impl Game for FirstGame {
 /// The first line of the game's stream; we are Black.
 fn full(moves: &str, status: &str) -> String {
     format!(
-        r#"{{"type":"gameFull","id":"g1","white":{{"id":"them"}},"black":{{"id":"us"}},"initialFen":"startpos","state":{{"type":"gameState","moves":"{moves}","status":"{status}"}}}}"#
+        r#"{{"type":"gameFull","id":"g1","white":{{"id":"them","name":"Them"}},"black":{{"id":"us"}},"initialFen":"startpos","state":{{"type":"gameState","moves":"{moves}","status":"{status}"}}}}"#
     )
 }
 
@@ -100,6 +103,17 @@ async fn a_game_goes_on_when_its_connection_does_not() {
         event.send(ours.into()).unwrap();
         let post = next(8).await.expect("an answer to the challenge");
         if post == "POST /api/challenge/c1/accept" {
+            // The engine is told once how the game went.
+            let finished = std::mem::take(&mut *engine.1.lock().unwrap());
+            let game = Finished {
+                opponent: "Them".into(),
+                us: shakmaty::Color::Black,
+                initial_fen: "startpos".into(),
+                moves: moves.split(' ').map(String::from).collect(),
+                result: 500,
+                expected: 500,
+            };
+            assert_eq!(finished, [game]);
             return;
         }
         assert_eq!(post, "POST /api/challenge/c1/decline reason=later");
