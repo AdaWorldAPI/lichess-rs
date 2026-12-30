@@ -270,14 +270,18 @@ impl<'n> Table<'n> {
 
     /// Play the answer that is there already, or search for one.
     fn move_for(&mut self, turn: &Turn, stop: &AtomicBool) -> Option<String> {
-        let ready = self.engine.at_once().filter(|_| self.how.at_once);
+        let limits = limits(turn);
+        self.engine
+            .set_move_overhead(overhead(turn, self.how.overhead));
+        self.engine.set_clock(limits);
+        let ready = if self.how.at_once {
+            self.engine.at_once()
+        } else {
+            None
+        };
         let best = match ready {
             Some(answer) => answer.best_move,
-            None => {
-                let overhead = overhead(turn, self.how.overhead);
-                self.engine.set_move_overhead(overhead);
-                self.engine.go(limits(turn), stop).best_move
-            }
+            None => self.engine.go(limits, stop).best_move,
         };
         if best == Move::NONE {
             return None;
@@ -397,6 +401,59 @@ mod tests {
         let begun = Instant::now();
         drop(game);
         assert!(begun.elapsed() < Duration::from_millis(500));
+    }
+
+    /// A likely reply that had its search on the other side's time costs no time of ours,
+    /// unless that is switched off.
+    #[test]
+    fn a_prepared_answer_is_played_at_once() {
+        for at_once in [true, false] {
+            let Some(net) = net() else { return };
+            let how = How {
+                table_mb: 16,
+                at_once,
+                ..how(0)
+            };
+            let moves = list("e2e4 e7e5 g1f3 b8c6");
+            let begin = || {
+                let t = turn(&moves, 10_000);
+                let mut table = Table::set_up(&net, how, &t).unwrap();
+                table.move_for(&t, &AtomicBool::new(false)).unwrap();
+                // Long enough for the searches of all the likely replies.
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(2500));
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    table.engine.grow(&stop);
+                });
+                table
+            };
+            let (tx, rx) = channel();
+            std::thread::scope(|threads| {
+                let run = || {
+                    let mut table = begin();
+                    let reply = table.engine.ready().unwrap().0;
+                    let mut played = table.moves.clone();
+                    played.push(table.write(reply));
+                    let t = turn(&played, 3_000);
+                    table = table.follow(&t).unwrap();
+                    let begun = Instant::now();
+                    assert!(table.move_for(&t, &AtomicBool::new(false)).is_some());
+                    tx.send(begun.elapsed()).unwrap();
+                    let left = table.engine.clock().time[0];
+                    assert!(
+                        (1_000..=3_000).contains(&left),
+                        "the clock of this turn: {left}"
+                    );
+                };
+                let thread = std::thread::Builder::new().stack_size(STACK);
+                thread.spawn_scoped(threads, run).unwrap();
+            });
+            let took = rx.recv().unwrap();
+            assert_eq!(took < Duration::from_millis(10), at_once, "{took:?}");
+        }
     }
 
     /// The reserve is full on a good clock or with an increment, and leaves a fifth of
