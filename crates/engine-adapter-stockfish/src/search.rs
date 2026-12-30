@@ -437,11 +437,16 @@ mod tests {
                     let reply = table.engine.ready().unwrap().0;
                     let mut played = table.moves.clone();
                     played.push(table.write(reply));
-                    let t = turn(&played, 10_000);
+                    let t = turn(&played, 3_000);
                     table = table.follow(&t).unwrap();
                     let begun = Instant::now();
                     assert!(table.move_for(&t, &AtomicBool::new(false)).is_some());
                     tx.send(begun.elapsed()).unwrap();
+                    let left = table.engine.clock().time[0];
+                    assert!(
+                        (1_000..=3_000).contains(&left),
+                        "the clock of this turn: {left}"
+                    );
                 };
                 let thread = std::thread::Builder::new().stack_size(STACK);
                 thread.spawn_scoped(threads, run).unwrap();
