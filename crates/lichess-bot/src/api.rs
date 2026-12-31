@@ -371,9 +371,10 @@ impl BotClient {
         Ok(success("GET /api/account", resp).await?.json().await?)
     }
 
-    /// `GET /api/bot/online`: the bots that are online, the first hundred.
+    /// `GET /api/bot/online`: the bots that are online, as many as
+    /// lichess lists. They come in no order of rating: of the first hundred only a few are near ours.
     pub async fn online_bots(&self) -> Result<Vec<User>, BotError> {
-        let resp = self.get("/api/bot/online?nb=100").send().await?;
+        let resp = self.get("/api/bot/online?nb=512").send().await?;
         let text = success("GET /api/bot/online", resp).await?.text().await?;
         let lines = text.lines().filter(|l| !l.trim().is_empty());
         Ok(lines.map(serde_json::from_str).collect::<Result<_, _>>()?)

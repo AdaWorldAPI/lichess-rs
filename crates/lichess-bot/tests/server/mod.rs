@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// The bots that are online. We have no rating yet, so 1500 counts.
 const BOTS: &str = r#"{"id":"us","username":"Us","title":"BOT","perfs":{"blitz":{"games":9,"rating":1500,"rd":45,"prog":0}}}
-{"id":"strong","username":"Strong","title":"BOT","perfs":{"blitz":{"games":9,"rating":2900,"rd":45,"prog":0}}}
+{"id":"strong","username":"Strong","title":"BOT","perfs":{"blitz":{"games":9,"rating":1850,"rd":45,"prog":0}}}
 {"id":"tired","username":"Tired","title":"BOT","perfs":{"blitz":{"games":9,"rating":1700,"rd":45,"prog":0}}}
 {"id":"even","username":"Even","title":"BOT","perfs":{"blitz":{"games":9,"rating":1510,"rd":45,"prog":0}}}
 "#;
@@ -103,7 +103,7 @@ async fn serve(
     }
     let arena = arena.lock().unwrap().clone();
     let (status, body) = match request.as_str() {
-        "GET /api/bot/online?nb=100" => ("200 OK", BOTS),
+        "GET /api/bot/online?nb=512" => ("200 OK", BOTS),
         r if r.contains("/move/") && arena == REFUSE => ("400 Bad Request", "{}"),
         "POST /api/challenge/tired" => ("429 Too Many Requests", "{}"),
         "GET /api/tournament/t1" => ("200 OK", arena.as_str()),
