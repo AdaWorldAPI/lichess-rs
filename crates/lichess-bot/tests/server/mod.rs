@@ -31,6 +31,9 @@ const ALIVE: Duration = Duration::from_millis(200);
 pub const BREAK: &str = "<break>";
 #[allow(dead_code)]
 pub const SILENCE: &str = "<silence>";
+/// Sent as a line: the stream ends as it does when another program opens the same one.
+#[allow(dead_code)]
+pub const TAKEN: &str = "<taken>";
 /// As the tournament: every move is refused.
 pub const REFUSE: &str = "<refuse>";
 
@@ -71,6 +74,11 @@ async fn serve(
                 Ok(None) => return,
                 Err(_) => String::new(),
             };
+            if line == TAKEN {
+                *slot.lock().unwrap() = Some(lines);
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                return;
+            }
             let chunk = format!("{:x}\r\n{line}\n\r\n", line.len() + 1);
             let ends = line == BREAK || line == SILENCE;
             if ends || socket.write_all(chunk.as_bytes()).await.is_err() {

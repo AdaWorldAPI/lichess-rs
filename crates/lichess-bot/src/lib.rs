@@ -38,6 +38,21 @@ use tournament::Entry;
 /// minute at least after "too many requests".
 const PAUSES: (u64, u64, u64) = (2, 60, 15 * 60);
 
+/// Ends when the process is told to end. As the first process of a container it has to
+/// listen for that itself: the signal does nothing there otherwise, and the old bot would
+/// go on closing the streams of the new one until it is killed.
+async fn told_to_end() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut end) = signal(SignalKind::terminate()) {
+            end.recv().await;
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 /// How long to wait before opening the event stream again, after `short` streams in a row
 /// that did not last a minute. Another program with the same account, such as the old bot
 /// while a new version starts, closes our stream and we close theirs; so a stream that
@@ -56,7 +71,8 @@ fn pause(short: u32, error: Option<&BotError>) -> Duration {
 
 /// Run the bot forever with `engine`: authenticate with `LICHESS_BOT_TOKEN`,
 /// hold the account event stream open, play every accepted game. Returns
-/// only on a configuration or authentication error.
+/// only on a configuration or authentication error. Told to end, it ends the process at once:
+/// the next one goes on with the games from where they are.
 pub async fn run(engine: Arc<dyn Engine + Send + Sync>) -> Result<(), BotError> {
     let token = std::env::var("LICHESS_BOT_TOKEN").map_err(|_| {
         BotError::Config(
@@ -66,7 +82,14 @@ pub async fn run(engine: Arc<dyn Engine + Send + Sync>) -> Result<(), BotError> 
         )
     })?;
     let entry = Entry::from_env()?;
-    run_with(BotClient::new(token), engine, Seek::from_env(), entry).await
+    tokio::select! {
+        result = run_with(BotClient::new(token), engine, Seek::from_env(), entry) => result,
+        () = told_to_end() => {
+            println!("told to end; running games go on with the next bot");
+            // Not by returning, which would wait for the searches.
+            std::process::exit(0)
+        }
+    }
 }
 
 /// [`run`] with a client of the caller's, such as one for a test server. With `seek` it
@@ -123,7 +146,12 @@ pub async fn run_with(
         } else {
             0
         };
-        let pause = pause(short, result.as_ref().err());
+        // The old bot closes our stream while it is still there; the newer one insists.
+        let pause = if result.is_ok() && bot.is_new() {
+            Duration::from_secs(PAUSES.0)
+        } else {
+            pause(short, result.as_ref().err())
+        };
         println!("reconnecting in {}s", pause.as_secs());
         tokio::time::sleep(pause).await;
     }

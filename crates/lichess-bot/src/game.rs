@@ -148,6 +148,13 @@ pub async fn play_game(
             // It would be the same again.
             Err(e) => return Err(e),
         };
+        // The old bot closes the stream while it is still there. The newer one insists, and
+        // does not count these: our clock may be running.
+        if error.is_none() && played.bot.is_new() {
+            println!("[{}] the game's stream was taken; again in 1s", played.id);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
         failures = if begun.elapsed() >= LASTED {
             1
         } else {
