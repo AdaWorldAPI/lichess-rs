@@ -1,10 +1,10 @@
 //! Challenging other bots, off unless `LICHESS_CHALLENGE=1`.
 //!
-//! A new bot gets few challenges, and without games there is no rating. So when no game
-//! is on, the bot asks another one for a rated game of standard chess at 3+2.
+//! A new bot gets few challenges, and without games there is no rating. So while it has
+//! room, the bot asks another one for a rated game of standard chess at 3+2. Of its seats
+//! one stays free for those who challenge it; with two or fewer, that is when no game is on.
 //!
-//! It is meant to be a quiet guest: one challenge at a time and never while a game is
-//! played, no more than [`Seek::per_day`] in 24 hours, the same bot at most once in that
+//! It is meant to be a quiet guest: one challenge at a time, no more than [`Seek::per_day`] in 24 hours, the same bot at most once in that
 //! time whatever it answered, and a long pause as soon as lichess says "too many
 //! requests". Only bots are asked, from lichess's own list of those online.
 
@@ -103,7 +103,8 @@ impl Asked {
     }
 }
 
-/// Look for games as long as the bot runs. `seats` are all free when no game is on.
+/// Look for games as long as the bot runs. One of the seats is left for
+/// others; `seats` are all free when no game is on.
 pub(crate) async fn seek_games(bot: Arc<BotClient>, seats: Arc<Semaphore>, all: usize, how: Seek) {
     println!(
         "challenging other bots, at most {} times a day",
@@ -116,7 +117,7 @@ pub(crate) async fn seek_games(bot: Arc<BotClient>, seats: Arc<Semaphore>, all: 
     loop {
         tokio::time::sleep(wait).await;
         wait = how.pause;
-        if seats.available_permits() < all {
+        if seats.available_permits() < all.min(2) {
             continue;
         }
         let result = async {

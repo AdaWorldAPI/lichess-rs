@@ -130,9 +130,10 @@ Every game in progress keeps one core busy, on the opponent's time as well.
 These variables are optional:
 
 - `LICHESS_MAX_GAMES`: games at once, 2 by default. Further challenges are
-  declined with "later".
-- `LICHESS_CHALLENGE=1`: when no game is on, challenge another bot of a similar rating to
-  a rated game at 3+2. Off by default. At most `LICHESS_CHALLENGES_PER_DAY` times in 24
+  declined with "later". Games without a clock are always declined, and one that is there
+  takes no seat.
+- `LICHESS_CHALLENGE=1`: while two seats are free, challenge another bot of a similar rating
+  to a rated game at 3+2; one seat stays for those who challenge the bot. Off by default. At most `LICHESS_CHALLENGES_PER_DAY` times in 24
   hours, 20 unless set, and the same bot once.
 - `LICHESS_TOURNAMENT=id` or `id:team`: play in this arena tournament. Its organiser must
   allow bots ("Bot players are allowed" on its page). The bot enters it as soon as it can, and

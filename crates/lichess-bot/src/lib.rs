@@ -213,7 +213,9 @@ async fn event_loop(
                     // A game that has started is played even when the seats are
                     // taken: two challenges may have been accepted at once, and a
                     // tournament keeps all of them.
-                    let seat = Arc::clone(seats).try_acquire_owned();
+                    // A game without a clock takes none, so that it keeps no others away.
+                    let seat =
+                        (!info.speed.is_slow()).then(|| Arc::clone(seats).try_acquire_owned());
                     tokio::spawn(async move {
                         let (_seat, _this) = (seat, this);
                         if let Err(e) = game::play_game(bot, engine, our_id, game_id.clone()).await
@@ -246,7 +248,7 @@ async fn event_loop(
 }
 
 /// Challenge policy (iron rule 6 — bot etiquette): accept standard-variant
-/// challenges, decline everything else with an honest reason. Rated standard
+/// challenges with a clock, decline everything else with an honest reason. Rated standard
 /// challenges are the ELO measurement vehicle, so they are accepted.
 async fn on_challenge(bot: &BotClient, c: &Challenge, free: bool) {
     let who = c
@@ -257,7 +259,12 @@ async fn on_challenge(bot: &BotClient, c: &Challenge, free: bool) {
             None => u.id.clone(),
         })
         .unwrap_or_else(|| "<open>".to_string());
-    if !free {
+    if c.speed.is_slow() {
+        println!("declining challenge {} from {who}: it has no clock", c.id);
+        if let Err(e) = bot.decline_challenge(&c.id, "tooSlow").await {
+            eprintln!("decline {} failed: {e}", c.id);
+        }
+    } else if !free {
         println!(
             "declining challenge {} from {who}: all seats are taken",
             c.id
@@ -268,7 +275,7 @@ async fn on_challenge(bot: &BotClient, c: &Challenge, free: bool) {
     } else if c.variant.key == "standard" {
         println!(
             "accepting challenge {} from {who} (rated={}, speed={})",
-            c.id, c.rated, c.speed
+            c.id, c.rated, c.speed.0
         );
         if let Err(e) = bot.accept_challenge(&c.id).await {
             eprintln!("accept {} failed: {e}", c.id);
