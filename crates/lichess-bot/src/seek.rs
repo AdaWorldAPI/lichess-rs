@@ -20,6 +20,9 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// lichess lets a bot play 100 games a day against other bots, as the community of bot
 /// developers has it; the API's documentation gives no number.
 const MOST_PER_DAY: usize = 100;
+/// Nobody further from our rating than this is asked. At 400 points the better one is
+/// expected to take ten points of eleven; beyond that a game says little about either.
+const FAR: u32 = 400;
 /// The clock of a challenge: seconds, and seconds for every move.
 pub const CLOCK: (u32, u32) = (180, 2);
 
@@ -76,7 +79,8 @@ struct Asked(HashMap<String, Instant>);
 
 impl Asked {
     /// The bot to ask next: the one with the rating nearest to ours that has a settled
-    /// rating itself and was not asked in the last 24 hours. None when enough were asked.
+    /// rating itself, not more than [`FAR`] away, and was not asked in the last 24 hours.
+    /// None when enough were asked, or nobody is left.
     fn next<'a>(
         &mut self,
         per_day: usize,
@@ -89,6 +93,7 @@ impl Asked {
             return None;
         }
         let ours = us.perfs.blitz.rating;
+        let far = |u: &&User| u.perfs.blitz.rating.abs_diff(ours);
         let fit = |u: &&User| {
             u.id != us.id
                 && u.title.as_deref() == Some("BOT")
@@ -96,9 +101,9 @@ impl Asked {
                 && !u.disabled
                 && u.perfs.blitz.games > 0
                 && !u.perfs.blitz.prov
+                && far(u) <= FAR
                 && !self.0.contains_key(&u.id)
         };
-        let far = |u: &&User| u.perfs.blitz.rating.abs_diff(ours);
         online.iter().filter(fit).min_by_key(far)
     }
 }
@@ -180,7 +185,7 @@ mod tests {
     #[test]
     fn it_asks_the_nearest_bot_and_each_one_once_a_day() {
         let us = user("us", 2000);
-        let mut online = vec![us.clone(), user("far", 1200), user("near", 2100)];
+        let mut online = vec![us.clone(), user("far", 1600), user("near", 2100)];
         // None of these is asked, though all are nearer.
         let mut not = |id: &str, change: fn(&mut User)| {
             let mut u = user(id, 2000);
@@ -192,6 +197,8 @@ mod tests {
         not("marked", |u| u.tos_violation = true);
         not("new", |u| u.perfs.blitz.prov = true);
         not("unplayed", |u| u.perfs.blitz.games = 0);
+        // Nor are these, though nobody else is left at the end.
+        online.extend([user("weak", 1599), user("strong", 2401)]);
 
         let mut asked = Asked::default();
         let start = Instant::now();
