@@ -2,11 +2,12 @@
 //! position with shakmaty, and when it is our turn ask the [`Engine`] for a
 //! move and submit it.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine_adapter::{Clock, Engine, Finished, Game, Turn};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use shakmaty::{fen::Fen, uci::UciMove, CastlingMode, Chess, Color, Position};
 
 use crate::api::{BotClient, BotError, GameFull, GameState, NdjsonLines};
@@ -106,6 +107,14 @@ struct Played {
     id: String,
     /// The engine's game, away while it thinks.
     game: Option<Box<dyn Game>>,
+    /// The last answer of the engine, and the moves of the game it is for. When it could not
+    /// be sent and the game still stands there, it is not thought about again.
+    answer: Option<(String, String)>,
+}
+
+/// Whether one of these lines says how the game stands.
+fn has_state(lines: &VecDeque<String>) -> bool {
+    lines.iter().any(|l| l.contains(r#""gameState""#))
 }
 
 /// Failures in a row, after which a game is given up: some eight minutes of trying.
@@ -137,6 +146,7 @@ pub async fn play_game(
         our_id,
         id: game_id,
         game: None,
+        answer: None,
     };
     let mut failures = 0;
     loop {
@@ -179,12 +189,14 @@ impl Played {
         let resp = self.bot.open_game_stream(&self.id).await?;
         let mut stream = resp.bytes_stream();
         let mut lines = NdjsonLines::new();
+        let mut waiting = VecDeque::new();
         let mut setup: Option<Setup> = None;
         let bot = Arc::clone(&self.bot);
 
+        let lost = |e: reqwest::Error| BotError::Http(e.to_string());
         while let Some(chunk) = bot.heard(stream.next()).await? {
-            let chunk = chunk.map_err(|e| BotError::Http(e.to_string()))?;
-            for line in lines.push(&chunk) {
+            waiting.extend(lines.push(&chunk.map_err(lost)?));
+            while let Some(line) = waiting.pop_front() {
                 let v: serde_json::Value = serde_json::from_str(&line)?;
                 let state: GameState = match v.get("type").and_then(|t| t.as_str()) {
                     Some("gameFull") => {
@@ -226,20 +238,42 @@ impl Played {
                         "gameState before gameFull on game stream".to_string(),
                     ));
                 };
-                if self.on_state(setup, &state).await? {
+                if self.is_over(setup, &state)? {
                     return Ok(true);
                 }
+                if has_state(&waiting) {
+                    continue; // it goes on from a later one
+                }
+                let Some(uci) = self.think(setup, &state).await? else {
+                    continue;
+                };
+                // The game may have gone on while the engine thought: another bot with this
+                // account may have moved, such as the old one when a new version starts. A
+                // move for the old position can be legal in the new one, and lichess would
+                // take it. So hear first what has come, and with the stream gone, ask.
+                while let Some(chunk) = stream.next().now_or_never() {
+                    let Some(chunk) = chunk else {
+                        return Ok(false);
+                    };
+                    waiting.extend(lines.push(&chunk.map_err(lost)?));
+                }
+                if has_state(&waiting) {
+                    continue;
+                }
+                println!(
+                    "[{}] plays {uci} (wtime={}ms btime={}ms)",
+                    self.id, state.wtime, state.btime
+                );
+                bot.play_move(&self.id, &uci).await?;
             }
         }
         Ok(false)
     }
 
-    /// React to one `gameState`: if the game is running and it is our turn,
-    /// compute and submit a move. Whether the game is over.
-    async fn on_state(&mut self, setup: &Setup, state: &GameState) -> Result<bool, BotError> {
-        let game_id = &self.id;
+    /// Whether the game is over; if so, the engine learns how it ended.
+    fn is_over(&self, setup: &Setup, state: &GameState) -> Result<bool, BotError> {
         if !state.is_running() {
-            println!("[{game_id}] game over: status={}", state.status);
+            println!("[{}] game over: status={}", self.id, state.status);
             if let Some((result, expected)) = learned(state, setup.ratings) {
                 let (_, moves) = position_after(&setup.initial_fen, &state.moves)?;
                 self.engine.finished(Finished {
@@ -251,11 +285,22 @@ impl Played {
                     expected,
                 });
             }
-            return Ok(true);
         }
+        Ok(!state.is_running())
+    }
+
+    /// Our move, when it is our turn.
+    async fn think(
+        &mut self,
+        setup: &Setup,
+        state: &GameState,
+    ) -> Result<Option<String>, BotError> {
         let (pos, moves) = position_after(&setup.initial_fen, &state.moves)?;
         if pos.turn() != setup.color {
-            return Ok(false); // opponent to move; wait for the next line
+            return Ok(None); // opponent to move; wait for the next line
+        }
+        if let Some((_, uci)) = self.answer.as_ref().filter(|(at, _)| *at == state.moves) {
+            return Ok(Some(uci.clone()));
         }
         let clock = |left, increment| Clock { left, increment };
         let turn = Turn {
@@ -278,22 +323,15 @@ impl Played {
         .await
         .map_err(|e| BotError::Game(format!("the engine failed: {e}")))?;
         self.game = Some(game);
-        match best {
-            Some(m) => {
-                let uci = m.to_uci(pos.castles().mode()).to_string();
-                println!(
-                    "[{game_id}] plays {uci} (wtime={}ms btime={}ms)",
-                    state.wtime, state.btime
-                );
-                self.bot.play_move(game_id, &uci).await?;
-            }
-            None => {
-                // Terminal locally but stream says running — let the server's
-                // next gameState resolve it rather than guessing.
-                println!("[{game_id}] no legal move locally; awaiting server state");
-            }
-        }
-        Ok(false)
+        let Some(best) = best else {
+            // Terminal locally but stream says running — let the server's
+            // next gameState resolve it rather than guessing.
+            println!("[{}] no legal move locally; awaiting server state", self.id);
+            return Ok(None);
+        };
+        let uci = best.to_uci(pos.castles().mode()).to_string();
+        self.answer = Some((state.moves.clone(), uci.clone()));
+        Ok(Some(uci))
     }
 }
 
