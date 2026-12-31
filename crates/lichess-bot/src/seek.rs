@@ -37,7 +37,8 @@ pub struct Seek {
     /// The first pause after a refusal for too many requests; every further one in a row
     /// doubles it, up to a day.
     pub refused: Duration,
-    /// How long the list of bots and the own rating are used.
+    /// How long the list of bots and the own rating are used while somebody on it can be
+    /// asked. With nobody left, it is read again at every look: bots come and go.
     pub list_age: Duration,
 }
 
@@ -47,7 +48,7 @@ impl Default for Seek {
             per_day: 20,
             pause: Duration::from_secs(5 * 60),
             refused: Duration::from_secs(15 * 60),
-            list_age: Duration::from_secs(60 * 60),
+            list_age: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -135,6 +136,9 @@ pub(crate) async fn seek_games(bot: Arc<BotClient>, seats: Arc<Semaphore>, all: 
             }
             let (_, us, online) = known.as_ref().expect("just read");
             let Some(them) = asked.next(how.per_day, us, online, now) else {
+                if asked.0.len() < how.per_day {
+                    known = None;
+                }
                 return Ok(());
             };
             asked.0.insert(them.id.clone(), now);

@@ -1,6 +1,7 @@
 //! A server that speaks as much of the lichess Bot API as the bot uses, written from the
 //! API's documentation.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +15,10 @@ const BOTS: &str = r#"{"id":"us","username":"Us","title":"BOT","perfs":{"blitz":
 {"id":"tired","username":"Tired","title":"BOT","perfs":{"blitz":{"games":9,"rating":1700,"rd":45,"prog":0}}}
 {"id":"even","username":"Even","title":"BOT","perfs":{"blitz":{"games":9,"rating":1510,"rd":45,"prog":0}}}
 "#;
+
+/// How often the list of bots was read.
+#[allow(dead_code)]
+pub static LISTED: AtomicUsize = AtomicUsize::new(0);
 
 /// One stream the bot holds open: what is sent here arrives there as a line. After [`BREAK`]
 /// or [`SILENCE`] the next one that is opened goes on with the lines.
@@ -100,6 +105,9 @@ async fn serve(
         socket.read_exact(&mut form).await.unwrap();
         let form = String::from_utf8(form).unwrap();
         let _ = posts.send(format!("{request} {form}").trim_end().to_string());
+    }
+    if request == "GET /api/bot/online?nb=512" {
+        LISTED.fetch_add(1, Ordering::Relaxed);
     }
     let arena = arena.lock().unwrap().clone();
     let (status, body) = match request.as_str() {
