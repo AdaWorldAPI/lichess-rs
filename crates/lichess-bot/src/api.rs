@@ -37,12 +37,24 @@ pub struct Challenge {
     #[serde(default)]
     pub rated: bool,
     pub variant: Variant,
-    /// `"bullet" | "blitz" | "rapid" | "classical" | "correspondence"`.
     #[serde(default)]
-    pub speed: String,
+    pub speed: Speed,
     /// Challenger user, absent for open challenges.
     #[serde(default)]
     pub challenger: Option<ChallengeUser>,
+}
+
+/// `"bullet" | "blitz" | "rapid" | "classical" | "correspondence"`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct Speed(pub String);
+
+impl Speed {
+    /// Days for a move, or no clock at all: lichess calls both correspondence. Such a game
+    /// takes hardly any time to play, but can go on for weeks when nobody moves.
+    pub fn is_slow(&self) -> bool {
+        self.0 == "correspondence"
+    }
 }
 
 /// What a `challengeDeclined` event says about a challenge of ours, as far as it is logged.
@@ -78,6 +90,8 @@ pub struct GameEventInfo {
     pub game_id: Option<String>,
     #[serde(rename = "gameId")]
     pub game_id_alt: Option<String>,
+    #[serde(default)]
+    pub speed: Speed,
 }
 
 impl GameEventInfo {
