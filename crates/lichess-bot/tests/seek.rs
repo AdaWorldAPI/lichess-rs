@@ -1,5 +1,6 @@
 //! The bot challenges others: whom, with what, and when not.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +51,11 @@ async fn it_challenges_when_idle_and_stops_when_refused() {
     assert_eq!(within(5000).await, to("tired"));
     // That was one too many: a long pause, then the last one, then nobody is left.
     assert_eq!(within(1000).await, None);
+    // While somebody was left, the list was read once.
     assert_eq!(within(5000).await, to("strong"));
+    let listed = || server::LISTED.load(Ordering::Relaxed);
+    assert_eq!(listed(), 1);
+    // Now it is read again at every look, in case somebody has come.
     assert_eq!(within(1000).await, None);
+    assert!((3..=6).contains(&listed()), "{}", listed());
 }
