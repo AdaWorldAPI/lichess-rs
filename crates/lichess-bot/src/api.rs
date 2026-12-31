@@ -14,7 +14,7 @@
 //! bot.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -317,6 +317,9 @@ pub struct BotClient {
     /// How long a stream may say nothing before it counts as broken. lichess sends an empty
     /// line every few seconds when there is nothing else.
     pub silence: Duration,
+    /// How long the bot is new, see [`is_new`](Self::is_new).
+    pub new_for: Duration,
+    begun: Instant,
 }
 
 impl BotClient {
@@ -339,7 +342,15 @@ impl BotClient {
             token,
             base,
             silence: Duration::from_secs(30),
+            new_for: Duration::from_secs(60),
+            begun: Instant::now(),
         }
+    }
+
+    /// Whether the bot that ran before may still be there. lichess gives a stream only to
+    /// the last one that opened it, so the two close each other's.
+    pub fn is_new(&self) -> bool {
+        self.begun.elapsed() < self.new_for
     }
 
     fn get(&self, path: &str) -> reqwest::RequestBuilder {

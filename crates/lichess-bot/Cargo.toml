@@ -15,7 +15,7 @@ engine-adapter = { path = "../engine-adapter" }
 # Registry shakmaty, same pin + rationale as engine-adapter (the two crates
 # must share one shakmaty so `Chess`/`Move` flow across the Engine trait).
 shakmaty = "=0.30.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 # rustls ONLY (never native-tls/openssl) — matches the sibling stockfish-web
 # convention; "stream" for the long-lived ndjson connections.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
