@@ -16,13 +16,19 @@ const GAMES: &str = include_str!("../games.tsv");
 pub(crate) struct Openings {
     book: Book,
     games: Mutex<Vec<Finished>>,
+    taste: Taste,
 }
 
 impl Openings {
-    pub(crate) fn new() -> Self {
+    /// `sharp` as in [`Taste`].
+    pub(crate) fn new(sharp: i32) -> Self {
         Openings {
             book: Book::read(BOOK).expect("the book can be read"),
             games: Mutex::new(GAMES.lines().filter_map(game).collect()),
+            taste: Taste {
+                sharp,
+                champion: None,
+            },
         }
     }
 
@@ -53,7 +59,7 @@ impl Openings {
                 mine.add(&self.book, &game.moves, game.result, game.expected);
             }
         }
-        let choice = mine.choose(&self.book, &pos, Taste::default())?;
+        let choice = mine.choose(&self.book, &pos, self.taste)?;
         let why = if choice.learned { "learned" } else { "usual" };
         println!("book: {} ({why}) {}", choice.uci, choice.name);
         Some(choice.uci)
@@ -108,7 +114,7 @@ mod tests {
 
     #[test]
     fn it_knows_the_games_played_so_far() {
-        let games = Openings::new().games.into_inner().unwrap();
+        let games = Openings::new(0).games.into_inner().unwrap();
         assert_eq!(games.len(), GAMES.lines().count());
         assert!(games.iter().any(|g| g.us == LichessColor::Black));
         assert!(games.iter().all(|g| g.moves.len() > 10));
@@ -117,7 +123,7 @@ mod tests {
     /// Lost games make it play something else, against that opponent and with that side only.
     #[test]
     fn it_learns_from_an_opponent_what_to_play_against_it() {
-        let openings = Openings::new();
+        let openings = Openings::new(0);
         let first = |who: &str| openings.choose(&turn(who, "startpos", "")).unwrap();
         let usual = first("somebody");
         for _ in 0..5 {
@@ -136,9 +142,18 @@ mod tests {
         assert_eq!(black("somebody"), black("another"));
     }
 
+    /// In the Berlin Defence most strong players castle, which is often drawn.
+    #[test]
+    fn a_sharper_book_leaves_the_usual_way() {
+        let berlin = turn("x", "startpos", "e2e4 e7e5 g1f3 b8c6 f1b5 g8f6");
+        let plays = |sharp| Openings::new(sharp).choose(&berlin).unwrap();
+        assert_eq!(plays(0), "e1g1");
+        assert_eq!(plays(200), "d2d3");
+    }
+
     #[test]
     fn it_is_silent_where_it_knows_nothing() {
-        let openings = Openings::new();
+        let openings = Openings::new(0);
         let of = |fen, moves| openings.choose(&turn("x", fen, moves));
         assert!(of("startpos", "e2e4 e7e5").is_some());
         assert_eq!(of("startpos", "e2e4 a7a6 h2h4 h7h5"), None);

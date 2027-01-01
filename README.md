@@ -150,6 +150,11 @@ These variables are optional:
   bot's results against the same opponent. Off by default. It begins with the games in
   `crates/engine-adapter-stockfish/games.tsv`; what it learns after that is gone when the
   bot restarts.
+- `STOCKFISH_BOOK_SHARP`: how much the book prefers moves after which strong players drew less
+  often, in thousandths of a point; 200 by default, 0 plays what scored best. Measured over 600
+  games each of 3 s and 0.03 s a move against the search without a book at half the time, its
+  first two moves as strong players play them: +129 Elo with 200 (95 %: 114 to 145), +104 with 0
+  (90 to 119), +100 without a book (86 to 114).
 - `STOCKFISH_ENGINE=static`: play `L1Static` instead.
 
 The engine is compiled for the CPU of the machine that builds the image
