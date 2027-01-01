@@ -24,6 +24,9 @@ use stockfish_rs::sf::types::Move;
 use crate::book::Openings;
 use crate::{load_net, uci_move, L1Error};
 
+/// The longest for a side's first move. No clock runs yet, and until it is made the other side
+/// may abort: one did after 31 s, when 34 s went into it.
+const FIRST_MS: i64 = 10_000;
 /// What one move takes on its way to lichess and back, in milliseconds.
 const MOVE_OVERHEAD: i64 = 300;
 /// What to keep on a clock without an increment until time gets short, in milliseconds.
@@ -371,6 +374,7 @@ fn limits(turn: &Turn) -> Limits {
             // A clock at zero would mean "no limit".
             time: clocks.map(|c| (to_plan(c).left as i64).max(1)),
             inc: clocks.map(|c| c.increment as i64),
+            move_time: if turn.moves.len() < 2 { FIRST_MS } else { 0 },
             ..Limits::default()
         },
         _ => Limits {
@@ -531,6 +535,26 @@ mod tests {
         assert!(played("e2e4 e7e5 g1f3 b8c6 h2h4 a7a5") > searched);
     }
 
+    /// FAILS IF: a first move takes as long as the clock allows, or a later one is cut short.
+    #[test]
+    fn a_first_move_does_not_keep_the_other_side_waiting() {
+        let line = ["e2e4", "e7e5", "g1f3"].map(String::from);
+        let most = |n: usize| limits(&turn(&line[..n], 180_000)).move_time;
+        assert_eq!([0, 1, 2, 3].map(most), [FIRST_MS, FIRST_MS, 0, 0]);
+
+        let Some(net) = net() else { return };
+        // On this clock a move would get minutes.
+        let clock = turn(&line[..1], HOURS_3_MS - 1);
+        let begun = Instant::now();
+        let mut game = Search::new(net, 16, false).game(false);
+        assert!(game.play(&clock).is_some());
+        let took = begun.elapsed().as_millis() as i64;
+        assert!(
+            (FIRST_MS / 2..FIRST_MS + 2_000).contains(&took),
+            "{took} ms"
+        );
+    }
+
     /// The reserve is full on a good clock or with an increment, and leaves a fifth of
     /// a low clock to think.
     #[test]
@@ -642,7 +666,8 @@ mod tests {
         let clocks = [(5_000, 2_000), (0, 2_000)];
         t.clock = Some(clocks.map(|(left, increment)| Clock { left, increment }));
         let l = limits(&t);
-        assert_eq!((l.time, l.inc, l.move_time), ([5_000, 1], [2_000; 2], 0));
+        let expected = ([5_000, 1], [2_000; 2], FIRST_MS);
+        assert_eq!((l.time, l.inc, l.move_time), expected);
         for clock in [
             None,
             Some(
