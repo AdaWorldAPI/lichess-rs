@@ -56,12 +56,18 @@ pub struct Search {
     book: Option<Arc<Openings>>,
 }
 
+/// The taste of the book that the bot plays, for [`Search::with_book`]. 600 games each of 3 s
+/// against the search without a book at 1.5 s: +129 Elo (95 %: 114 to 145), with a taste of 0
+/// +104 (90 to 119), without a book +100 (86 to 114).
+const SHARP: i32 = 200;
+
 impl Search {
     /// Load the net from `$STOCKFISH_NET_2`. Each game gets a table of
     /// `$STOCKFISH_HASH_MB` MiB, 64 if unset; `$STOCKFISH_PONDER=0` turns
     /// thinking on the opponent's time off, and `$STOCKFISH_STAKE` sets
     /// [`stake`](Self::stake), 0 if unset. `$STOCKFISH_BOOK=1` lets it play from the opening
-    /// book.
+    /// book, with the taste of `$STOCKFISH_BOOK_SHARP` (see [`with_book`](Self::with_book)),
+    /// [`SHARP`] if unset.
     pub fn from_env() -> Result<Self, L1Error> {
         let table_mb = std::env::var("STOCKFISH_HASH_MB").ok();
         let mut search = Self::new(
@@ -72,7 +78,8 @@ impl Search {
         let stake = std::env::var("STOCKFISH_STAKE").ok();
         search.stake = stake.and_then(|s| s.parse().ok()).unwrap_or(0);
         if std::env::var("STOCKFISH_BOOK").as_deref() == Ok("1") {
-            search = search.with_book();
+            let sharp = std::env::var("STOCKFISH_BOOK_SHARP").ok();
+            search = search.with_book(sharp.and_then(|s| s.parse().ok()).unwrap_or(SHARP));
         }
         Ok(search)
     }
@@ -89,9 +96,11 @@ impl Search {
         }
     }
 
-    /// Play from the opening book for as long as it goes, and learn from the games.
-    pub fn with_book(mut self) -> Self {
-        self.book = Some(Arc::new(Openings::new()));
+    /// Play from the opening book for as long as it goes, and learn from the games. Above 0
+    /// `sharp` prefers moves after which fewer games of strong players were drawn: what a move
+    /// is worth more, in thousandths of a point, when none was than when all were.
+    pub fn with_book(mut self, sharp: i32) -> Self {
+        self.book = Some(Arc::new(Openings::new(sharp)));
         self
     }
 
@@ -509,7 +518,7 @@ mod tests {
     #[test]
     fn it_plays_from_the_book_and_then_searches() {
         let Some(net) = net() else { return };
-        let mut game = Arc::new(Search::new(net, 16, false).with_book()).new_game();
+        let mut game = Arc::new(Search::new(net, 16, false).with_book(0)).new_game();
         let mut played = |moves: &str| {
             let t = turn(&list(moves), 60_000);
             let begun = Instant::now();
