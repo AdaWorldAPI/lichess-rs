@@ -3,7 +3,7 @@
 //! `STOCKFISH_NET_2=... cargo run --release --example match -- [A] [B] [games] [seconds] [at once] [B's seconds]`
 //! with `ahead` (the bot's engine), `search` (the same without thinking on the
 //! opponent's time), `wait` (`ahead` without answering at once), `bold:N` (`search` with a stake of N) `book:N` (`search` with the
-//! opening book and a taste of N) or `static`. The openings are the positions after two moves of each side
+//! opening book and a taste of N), `threads:N` (`search` with N threads) or `static`. The openings are the positions after two moves of each side
 //! that strong players had most often, each played from both sides. An unfinished game after
 //! 160 moves is a draw. As many games run at once as the fifth argument says.
 //!
@@ -83,6 +83,11 @@ fn engine(kind: &str) -> Arc<dyn Engine + Send + Sync> {
     }
     if let Some(stake) = kind.strip_prefix("bold:") {
         return Arc::new(search(false, stake.parse().expect("a stake")));
+    }
+    if let Some(threads) = kind.strip_prefix("threads:") {
+        let mut search = search(false, 0);
+        search.threads = threads.parse().expect("a number of threads");
+        return Arc::new(search);
     }
     match kind {
         "ahead" => Arc::new(search(true, 0)),

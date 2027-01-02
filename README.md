@@ -144,6 +144,8 @@ These variables are optional:
   withdraw the bot from a tournament it has entered; do that on the tournament's page.
 - `STOCKFISH_PONDER=0`: do not think on the opponent's time.
 - `STOCKFISH_HASH_MB`: the transposition table of each game, 64 by default.
+- `STOCKFISH_THREADS`: the threads of each game, 1 by default. They also think on the
+  opponent's time, so a game uses that many cores all the time, and two games twice as many.
 - `STOCKFISH_STAKE`: an experiment, 0 (off) by default. What a move may cost, a pawn
   being 208, to be played for development, tempo and space. No gain was measured.
 - `STOCKFISH_BOOK=1`: play the opening from the book of `stockfish-rs`, which learns from the

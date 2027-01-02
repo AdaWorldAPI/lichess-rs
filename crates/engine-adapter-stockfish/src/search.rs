@@ -43,6 +43,8 @@ pub struct Search {
     net: Arc<Net>,
     /// MiB of the transposition table of each game.
     table_mb: usize,
+    /// The threads each game thinks with, on our time and on the opponent's.
+    pub threads: usize,
     /// Whether to think on the opponent's time.
     ahead: bool,
     /// Whether to play the answer to a reply at once when it had a whole search while the
@@ -66,8 +68,8 @@ const SHARP: i32 = 200;
 
 impl Search {
     /// Load the net from `$STOCKFISH_NET_2`. Each game gets a table of
-    /// `$STOCKFISH_HASH_MB` MiB, 64 if unset; `$STOCKFISH_PONDER=0` turns
-    /// thinking on the opponent's time off, and `$STOCKFISH_STAKE` sets
+    /// `$STOCKFISH_HASH_MB` MiB, 64 if unset, and `$STOCKFISH_THREADS` threads, 1 if
+    /// unset; `$STOCKFISH_PONDER=0` turns thinking on the opponent's time off, and `$STOCKFISH_STAKE` sets
     /// [`stake`](Self::stake), 0 if unset. `$STOCKFISH_BOOK=1` lets it play from the opening
     /// book, with the taste of `$STOCKFISH_BOOK_SHARP` (see [`with_book`](Self::with_book)),
     /// [`SHARP`] if unset.
@@ -78,6 +80,8 @@ impl Search {
             table_mb.and_then(|mb| mb.parse().ok()).unwrap_or(64),
             std::env::var("STOCKFISH_PONDER").as_deref() != Ok("0"),
         );
+        let threads = std::env::var("STOCKFISH_THREADS").ok();
+        search.threads = threads.and_then(|n| n.parse().ok()).unwrap_or(1);
         let stake = std::env::var("STOCKFISH_STAKE").ok();
         search.stake = stake.and_then(|s| s.parse().ok()).unwrap_or(0);
         if std::env::var("STOCKFISH_BOOK").as_deref() == Ok("1") {
@@ -91,6 +95,7 @@ impl Search {
         Search {
             net: Arc::new(net),
             table_mb,
+            threads: 1,
             ahead,
             at_once: true,
             move_overhead: MOVE_OVERHEAD,
@@ -111,6 +116,7 @@ impl Search {
         let net = Arc::clone(&self.net);
         let how = How {
             table_mb: self.table_mb,
+            threads: self.threads,
             overhead: self.move_overhead,
             stake: self.stake,
             at_once: self.at_once,
@@ -152,6 +158,7 @@ impl Engine for Search {
 #[derive(Clone, Copy)]
 struct How {
     table_mb: usize,
+    threads: usize,
     overhead: i64,
     stake: i32,
     at_once: bool,
@@ -266,6 +273,9 @@ impl<'n> Table<'n> {
             .map_err(|e| eprintln!("the engine refuses {line:?}: {e}"))
             .ok()?;
         let mut engine = Ahead::new(net, how.table_mb, game);
+        if how.threads > 1 {
+            engine.set_threads(how.threads);
+        }
         engine.temper = Temper {
             stake: how.stake,
             drive: true,
@@ -418,6 +428,7 @@ mod tests {
     fn how(stake: i32) -> How {
         How {
             table_mb: 1,
+            threads: 1,
             overhead: 0,
             stake,
             at_once: true,
@@ -693,5 +704,40 @@ mod tests {
             assert_eq!(table.engine.temper.stake, stake);
         }
         assert_eq!(Search::new(net, 1, true).stake, 0);
+    }
+
+    /// FAILS IF: the setting does not reach the engine, or a game with several threads does not
+    /// stop thinking ahead when it has to move.
+    #[test]
+    fn a_game_thinks_with_as_many_threads_as_it_is_told() {
+        let Some(net) = net() else { return };
+        for threads in [1, 3] {
+            let how = How { threads, ..how(0) };
+            let table = Table::set_up(&net, how, &turn(&[], 5_000)).expect("a legal line");
+            assert_eq!(table.engine.threads(), threads);
+        }
+        let mut search = Search::new(net, 1, true);
+        assert_eq!(search.threads, 1);
+        search.threads = 3;
+        let mut game = search.game(true);
+        let mut moves = Vec::new();
+        for _ in 0..8 {
+            let t = turn(&moves, 3_000);
+            let begun = Instant::now();
+            let m = game.play(&t).expect("a move");
+            assert!(begun.elapsed() < Duration::from_secs(3));
+            moves.push(
+                m.to_uci(lichess_shakmaty::CastlingMode::Standard)
+                    .to_string(),
+            );
+            let pos = turn(&moves, 0).pos;
+            let reply = pos.legal_moves().last().expect("a reply").clone();
+            moves.push(
+                reply
+                    .to_uci(lichess_shakmaty::CastlingMode::Standard)
+                    .to_string(),
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
 }
